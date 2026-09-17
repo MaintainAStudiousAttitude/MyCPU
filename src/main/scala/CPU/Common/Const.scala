@@ -60,8 +60,8 @@ trait ScalaOpConsts
     val B_J   = 7  // Jump
     val B_JR  = 8  // Jump Register
 
-    def isCondBranch(br: UInt): Bool = (br >= B_NE) && (br <= B_LTU) 
-    def isJump(br: UInt): Bool = (br >= B_J) && (br <= B_JR)
+    def isCondBranch(br: UInt): Bool = (br >= B_NE.asUInt) && (br <= B_LTU.asUInt) 
+    def isJump(br: UInt): Bool = (br >= B_J.asUInt) && (br <= B_JR.asUInt)
 
     //Register File Write Enable Signal
     def REN_0 = false.B

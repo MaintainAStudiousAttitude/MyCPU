@@ -5,7 +5,7 @@ import chisel3.util._
 
 import MyCPU.common._
 
-class BpuIO(implicit p: BpuParams)
+class BpuIO(implicit p: CoreParams)
 extends Bundle
 {
 
@@ -18,7 +18,7 @@ extends Bundle
     val pred_taken = Output(Bool())
 }
 
-class BPU(implicit p: BpuParams)
+class BPU(implicit p: CoreParams)
 extends Module
 with MyCPU.common.constants.ScalaOpConsts
 with MyCPU.common.constants.RISCVConsts
@@ -26,11 +26,11 @@ with MyCPU.common.constants.RISCVConsts
     val io = IO(new BpuIO)
     val pc_reg = io.pc_reg
 
-    val btb_size = p.btb_size
+    val btb_size = p.bpuParams.btb_size
     val bht_size = btb_size * 2
     val idx_w = log2Ceil(btb_size)
     
-    val btb_valid = RegInit(VecInit(Seq.fill(p.btb_size)(false.B)))
+    val btb_valid = RegInit(VecInit(Seq.fill(p.bpuParams.btb_size)(false.B)))
     val btb_tag = Reg(Vec(btb_size, UInt((p.xLen - idx_w - 3 ).W)))
     val btb_target = Reg(Vec(btb_size, UInt(p.xLen.W)))
     val btb_slot = Reg(Vec(btb_size, Bool()))

@@ -177,6 +177,7 @@ with MyCPU.common.constants.RISCVConsts
   io.cdb.bits.p_rd    := 0.U
   io.cdb.bits.data    := 0.U
   io.cdb.bits.exc     := false.B
+  io.cdb.bits.br_type   := 0.U
   //test
   io.cdb.bits.is_branch := false.B
   io.cdb.bits.br_taken  := false.B

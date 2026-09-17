@@ -276,8 +276,8 @@ with MyCPU.common.constants.RISCVConsts {
         rob_br_taken(i)  := Mux(is_wb && wb_is_branch, wb_br_taken, rob_br_taken(i))
         rob_br_target(i) := Mux(is_wb && wb_is_branch, wb_br_target, rob_br_target(i))
         rob_br_pc(i)     := Mux(is_wb && wb_is_branch, wb_br_pc, rob_br_pc(i))
-        rob_br_type      := Mux(is_wb && wb_is_branch, wb_br_type, rob_br_type(i))
-        rob_br_mispredict := Mux(is_alloc, false.B,
+        rob_br_type(i)      := Mux(is_wb && wb_is_branch, wb_br_type, rob_br_type(i))
+        rob_br_mispredict(i) := Mux(is_alloc, false.B,
                                 Mux(is_br_res_match, io.br_res.bits.mispredicted, rob_br_mispredict(i)))
     /*
         when (is_this_commit){

@@ -5,7 +5,7 @@ import chisel3.util._
 import chisel3.dontTouch
 
 import MyCPU.common._
-import MyCPU.bpu
+import MyCPU.bpu._
 
 
 class FrontEndIO(implicit p: CoreParams)
@@ -40,13 +40,13 @@ with MyCPU.common.constants.RISCVConsts
     val if1_ready = fq.io.enq.ready && io.imem.req.ready
     val if1_fire  = if1_ready && !io.redirect_valid
 
-    BPU.pc_reg := pc_reg
-    BPU.bpu_update := io.bpu_update
-    BPU.if1_fire := if1_fire
+    bpu.io.pc_reg := pc_reg
+    bpu.io.bpu_update := io.bpu_update
+    bpu.io.if1_fire := if1_fire
 
-    val pred_target = bpu.pred_target
-    val pred_slot = bpu.pred_slot
-    val pred_taken = bpu.pred_taken
+    val pred_target = bpu.io.pred_target
+    val pred_slot = bpu.io.pred_slot
+    val pred_taken = bpu.io.pred_taken
 
     io.imem.req.valid     := if1_fire
     io.imem.req.bits.addr := pc_reg & (~ 7.U(p.xLen.W))
