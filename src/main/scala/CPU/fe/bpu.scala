@@ -47,7 +47,7 @@ with MyCPU.common.constants.RISCVConsts
 
     val tag_match = btb_valid(fetch_idx) && (btb_tag(fetch_idx) === fetch_tag)
 
-    val slot_valid = !pc_reg(2) || (pred_slot === true.B)
+    val slot_valid = !pc_reg(2) || (slot_cand === true.B)
     val btb_hit = tag_match && slot_valid
 
     val bht_fetch_idx = Cat(fetch_idx, slot_cand)
@@ -74,7 +74,7 @@ with MyCPU.common.constants.RISCVConsts
             btb_tag(up_idx) := up_tag
             btb_target(up_idx) := io.bpu_update.bits.target
             btb_slot(up_idx) := up_slot
-            btb_is_branch := up_is_cond_br
+            btb_is_branch(up_idx) := up_is_cond_br
         }
         when(up_is_cond_br)//bht update
         {
@@ -86,12 +86,13 @@ with MyCPU.common.constants.RISCVConsts
                 when(old_cnt =/= 3.U)
                 {
                     bht(up_bht_idx) := old_cnt + 1.U
-                }.otherwise
+                }
+            }
+            .otherwise
+            {
+                when(old_cnt =/= 0.U)
                 {
-                    when(old_cnt =/= 0.U)
-                    {
-                        bht(up_bht_idx) := old_cnt - 1.U
-                    }
+                    bht(up_bht_idx) := old_cnt - 1.U
                 }
             }
         }
