@@ -24,6 +24,13 @@ class LsuIO(implicit p: CoreParams) extends Bundle {
   val rob_head_idx       = Input(UInt(p.robBits.W))
   val flush              = Input(Bool())
 
+  // debug: store 提交时同拍导出 (只读)
+  val dbg_store = Output(Vec(2, new StoreDebug))
+
+  // [NEW] fence.i 信号: committed store queue 是否为空
+  // ROB 在 fence.i 提交时等此信号为真,之后重定向并冲刷前端
+  val c_sq_empty = Output(Bool())
+
 }
 
 class StoreBufferEntry(implicit p: CoreParams) 
@@ -122,8 +129,22 @@ with MyCPU.common.constants.RISCVConsts
   }
   c_sq_tail := c_sq_tail + c0_valid.asUInt + c1_valid.asUInt
 
+  // debug: 提交槽对应的 store 信息，sb_valid 下一拍才清除，同拍读取安全
+  for (w <- 0 until 2) {
+    val cidx = io.commit_store(w).bits
+    io.dbg_store(w).valid := io.commit_store(w).valid
+    io.dbg_store(w).addr  := sb_addr(cidx)
+    io.dbg_store(w).data  := sb_data(cidx)
+    io.dbg_store(w).size  := sb_size(cidx)
+  }
+
   val sq_not_empty = c_sq_val(c_sq_head)
   val sq_head_entry = c_sq(c_sq_head)
+
+  // [NEW] fence.i 信号: committed store queue 是否为空
+  // 当无待提交的 store 时,fence.i 可以完成并冲刷前端
+  val c_sq_is_empty = c_sq_val.asUInt === 0.U
+  io.c_sq_empty := c_sq_is_empty
 
   // =========================================================
   // 3. Load 状态机与内存仲裁

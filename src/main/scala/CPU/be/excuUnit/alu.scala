@@ -39,6 +39,8 @@ with MyCPU.common.constants.RISCVConsts
 
     io.req.ready := true.B
 
+    val is_csr = uop.fu_code === FC_CSR.U
+
     val op1 = MuxLookup(uop.op1_sel, rs1_data) (Seq(
        OP1_RS1.U  -> rs1_data,
        OP1_PC.U   -> uop.pc,
@@ -47,11 +49,16 @@ with MyCPU.common.constants.RISCVConsts
 
      val op2 = MuxLookup(uop.op2_sel, rs2_data)(Seq(
        OP2_RS2.U  -> rs2_data,
+       OP2_ZERO.U -> 0.U,
        OP2_IMM.U  -> uop.imm,
        OP2_FOUR.U -> 4.U
     ))
 
     val shamt = Mux(uop.is_w, op2(4, 0), op2(5, 0))
+
+    // 字右移要先规整 op1:SRLW 零扩展低 32 位,SRAW 符号扩展低 32 位
+    val srl_op1 = Mux(uop.is_w, op1(31, 0), op1)
+    val sra_op1 = Mux(uop.is_w, op1(31, 0).asSInt.pad(p.xLen), op1.asSInt)
 
     val alu_out = MuxLookup(uop.alu_op, 0.U)(Seq(
        ALU_ADD.U  -> (op1 + op2),
@@ -60,8 +67,8 @@ with MyCPU.common.constants.RISCVConsts
        ALU_OR.U   -> (op1 | op2),
        ALU_XOR.U  -> (op1 ^ op2),
        ALU_SLL.U  -> (op1 << shamt)(p.xLen-1, 0),
-       ALU_SRL.U  -> (op1 >> shamt),
-       ALU_SRA.U  -> (op1.asSInt >> shamt).asUInt,
+       ALU_SRL.U  -> (srl_op1 >> shamt),
+       ALU_SRA.U  -> (sra_op1 >> shamt).asUInt,
        ALU_SLT.U  -> (op1.asSInt < op2.asSInt).asUInt, // 有符号比较
        ALU_SLTU.U -> (op1 < op2).asUInt                // 无符号比较
     ))
@@ -151,7 +158,8 @@ with MyCPU.common.constants.RISCVConsts
 
     io.cdb.valid := req_valid
     io.cdb.bits.rob_idx := uop.rob_idx
-    io.cdb.bits.p_rd := uop.p_rd
+    // CSR 的 rd 在提交点才写回, 这里不写 PRF、不唤醒消费者
+    io.cdb.bits.p_rd := Mux(is_csr, 0.U, uop.p_rd)
     io.cdb.bits.exc := uop.exception
 
     io.cdb.bits.data := Mux(is_jump, 

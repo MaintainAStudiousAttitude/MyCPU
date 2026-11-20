@@ -1,0 +1,562 @@
+#+TITLE:  MyCPU SV 验证框架设计文档
+#+AUTHOR: MyCPU 开发团队
+#+DATE:   2026-11-12
+#+OPTIONS: toc:2 num:t
+#+STARTUP: overview indent
+
+* 实施状态(2026-11-19 核对)
+*本文是设计文档,Layer 1~3 基本尚未实现。* 对照代码与仓库得到:
+| 层级                          | 状态                                                                                         |
+|-------------------------------+----------------------------------------------------------------------------------------------|
+| Layer 0 difftest              | 已搭建,见 =difftest-cpu-debug-notes.org=;比对 PC、指令、寄存器写、store;尚未针对 CSR/trap 更新 |
+| Layer 1 接口 SVA              | 未实现。=verification/= 目录下的 assert/cover 文件是 Chisel 生成的 layer 文件,不是本文的 property |
+| Layer 2 =chisel3.assert=      | 基本未实现:=src/main/scala= 里只有 =Frontend.scala= 一条 =assert(!enq_drop)=                 |
+| Layer 3 覆盖率                | 未实现                                                                                       |
+| Formal                        | 未实现(本文原本就标为备用方案)                                                              |
+- =Makefile= 已显式 bind =verification/= 层并用 =--assert= 编译,所以以后写进 Chisel 的 assert 在 Verilator 下会生效,
+  =main.cpp= 以 rc=7 报告。
+- 文中"ChiselTest 和 Verilator 双环境"的说法已过时:chiseltest 已移除,测试环境是 ChiselSim(=IsaSpec=)和 Verilator(difftest)。
+- M 态相关的新增模块(=CsrFile=、ROB 的 =csr_fire= 路径)没有在本文的 property 列表里,实施时需要补充。
+- "现有测试资产盘点"一节写于 11-12,已按 11-19 的情况在该节末尾补了更新。
+
+* 验证策略总览
+
+** 验证目标
+
+本框架在已有 difftest 体系之上构建，聚焦三个独立的正确性维度：
+
+- *协议合规*：总线接口的握手时序满足 valid/ready 协议约束
+- *内部状态一致*：FreeList、ROB、Issue Queue 的核心不变式在任意周期成立
+- *场景覆盖充分*：关键微架构路径（双路提交、ROB Walk、CDB 双路唤醒、rob_idx 绕回）均被测试向量实际触发
+
+明确不做的事：
+
+- 不替代 difftest 的指令语义正确性验证
+- 不以行覆盖率百分比作为验证完成的判据
+- 不引入 UVM（当前规模下过度设计，记录为后续可选扩展）
+
+** 分层模型
+
+#+begin_example
+┌─────────────────────────────────────────────────┐
+│  Layer 3  Functional Coverage                   │
+│           covergroup，bind 注入                 │
+│           回答：关键场景是否被实际触发过        │
+├─────────────────────────────────────────────────┤
+│  Layer 2  Internal Invariants                   │
+│           chisel3.assert，写入 Chisel 源码      │
+│           回答：内部状态在每个周期是否一致      │
+├─────────────────────────────────────────────────┤
+│  Layer 1  Interface Checkers                    │
+│           SVA 并发断言，bind 注入               │
+│           回答：总线协议是否合规                │
+├─────────────────────────────────────────────────┤
+│  Layer 0  Difftest（已有）                      │
+│           Verilator + Spike 单步对比            │
+│           回答：指令提交结果是否正确            │
+└─────────────────────────────────────────────────┘
+#+end_example
+
+** 各层分工与盲区
+
+| 手段                | 发现时机           | 诊断粒度     | 适合场景                       | 盲区                           |
+|---------------------+--------------------+--------------+--------------------------------+--------------------------------|
+| Difftest            | 指令提交后对比     | 寄存器结果级 | 指令语义正确性                 | FreeList 泄漏、ROB 状态撕裂    |
+| SVA 动态断言        | 违例当周期         | 信号周期级   | 接口协议时序                   | 内部寄存器不变式               |
+| chisel3.assert      | 违例当周期         | 信号周期级   | 内部状态一致性                 | 接口协议、跨模块时序           |
+| Functional Coverage | 仿真结束后统计     | 场景分布级   | 判断测试充分性                 | 不验证正确性，只统计覆盖       |
+| CRV                 | 违例当周期         | 信号周期级   | 探索设计者未预料的边界场景     | 需要约束设计，否则产生无效激励 |
+| Formal（可选）      | 穷举所有可达状态   | 完备性证明   | 小模块关键不变式               | 状态空间爆炸，大模块不可用     |
+
+** bind 注入策略
+
+Chisel elaborate 生成的内部信号名（=_GEN_xxx=）不跨版本稳定，
+直接修改生成的 SV 文件在下次 elaborate 后会全部失效。
+
+规则：
+
+- Layer 1 和 Layer 3 的所有 SV 模块通过 =bind= 注入，只绑定 IO 端口名
+- IO 端口名由 Chisel bundle 字段名决定，跨 elaborate 稳定
+- Layer 2 的内部不变式用 =chisel3.assert= 写在 Chisel 源码里，
+  编译进生成的 SV，在 ChiselTest 和 Verilator 两个环境下同时激活
+
+* 本项目可实现的测试种类
+
+** 动态仿真断言（SVA Simulation）
+
+在 Verilator =--assert= 模式下运行的并发断言（concurrent assertion）。
+
+适用场景：接口协议的时序约束，描述"信号 A 在条件 B 成立后第 N 拍必须满足 C"。
+
+核心语法：
+
+#+begin_src systemverilog
+// 蕴含算子：|-> 同拍检查，|=> 下一拍检查
+property valid_stable;
+  @(posedge clk) disable iff (reset)
+  (valid && !ready) |=> valid;
+endproperty
+assert property (valid_stable);
+
+// $stable：检查信号在相邻两拍间未发生变化
+property data_stable;
+  @(posedge clk) disable iff (reset)
+  (valid && !ready) |=> $stable(data);
+endproperty
+#+end_src
+
+局限：bind 只能绑定 IO 端口，无法访问 Chisel 生成的内部信号。
+
+** 内部不变式（chisel3.assert）
+
+写在 Chisel 源码里的即时断言，编译进生成的 SV 后在仿真时每周期求值。
+
+适用场景：模块内部寄存器的状态一致性，无法通过 IO 端口观测的不变式。
+
+核心语法：
+
+#+begin_src scala
+// 触发条件为真时，表达式必须成立
+chisel3.assert(condition, "描述性错误信息")
+
+// 典型用法：FreeList 分配前检查
+when(fire && need_alloc_0) {
+  chisel3.assert(!is_free(prd_0),
+    "no_double_alloc: prd_0 already free before allocation")
+}
+#+end_src
+
+优势：在现有 ChiselTest 测试运行时自动激活，零额外仿真成本。
+
+** 功能覆盖率（Functional Coverage）
+
+用 SV =covergroup= 描述设计意图中的关键场景，统计测试向量实际触发的分布。
+
+与代码覆盖率的本质区别：代码覆盖率反映哪些 RTL 代码被执行过，
+功能覆盖率反映哪些*设计意图中的场景*被触发过。
+一个 100% 代码覆盖率的测试集可能从未触发过"ROB 满载时发生误预测"这个场景。
+
+驱动测试选择的方式：
+
+#+begin_example
+运行仿真 → 读 coverage report → 找空 bin → 分析空 bin 对应场景
+→ 编写针对该场景的测试程序 → 重跑确认 bin 命中
+#+end_example
+
+** 约束随机验证（CRV）
+
+*** 本项目的折中方案
+
+完整的 SV CRV 需要编写 =rand class= + =constraint= + =randomize()= 调用链，
+工具链依赖支持完整 SV 的商业仿真器（VCS、Xcelium）。
+Verilator 对 SV rand 的支持有限，当前阶段不实现完整 SV CRV。
+
+采用 Python 偏置随机指令生成作为替代：在现有测试程序生成框架中，
+对特定指令序列模式赋予更高的生成概率，定向压测已知的高风险场景。
+
+*** 偏置方向
+
+| 偏置目标           | 压测场景                                   | 针对模块                |
+|--------------------+--------------------------------------------+-------------------------|
+| RAW 依赖密集       | 连续指令间存在数据依赖，压测唤醒与旁路路径 | Issue Queue、RenameUnit |
+| WAW 冲突           | 双发射组内两条指令写同一逻辑寄存器         | RenameUnit bypass net   |
+| 连续 Store 后 Load | Store Buffer 非空时 Load 阻塞路径          | LSU                     |
+| 分支密集循环       | 高频误预测，压测 ROB Walk 和 FreeList 回收 | ROB、RenameUnit         |
+| ROB 填满后分支     | Walk-under-full 场景                       | ROB                     |
+| rob_idx 绕回附近   | is_Younger 环绕边界                        | Issue Queue             |
+
+*** 完整 SV CRV 扩展记录
+
+后续若迁移到支持完整 SV 的仿真器，可实现：
+
+#+begin_src systemverilog
+class RVInstrSeq;
+  rand logic [31:0] instr;
+  rand logic [4:0]  rs1, rs2, rd;
+
+  // 约束：只生成 RV64I 合法编码
+  constraint legal_opcode {
+    instr[6:0] inside {
+      7'b0110011,  // R-type ALU
+      7'b0010011,  // I-type ALU
+      7'b0000011,  // Load
+      7'b0100011,  // Store
+      7'b1100011   // Branch
+    };
+  }
+
+  // 偏置：50% 概率产生 RAW 依赖
+  constraint raw_bias {
+    rs1 dist {prev_rd := 50, [0:31] := 50};
+  }
+endclass
+#+end_src
+
+** 形式化验证（Formal，可选扩展）
+
+*** 适用场景
+
+形式化验证穷举模块所有可达状态，对小模块的关键不变式给出完备性证明，
+不依赖测试向量。动态仿真无法覆盖的极端状态组合（如 FreeList 恰好剩 1 项时
+双路并发分配）在形式化工具下可以自动验证。
+
+本项目高收益目标：
+
+| 目标                         | 模块        | 形式化价值                                            |
+|------------------------------+-------------+-------------------------------------------------------|
+| FreeList partition invariant | RenameUnit  | 证明任意时刻每个 preg 恰好在 RAT 或 FreeList 之一    |
+| is_Younger 绕回正确性        | Issue Queue | 穷举所有 head/rob_idx 组合，证明环形减法无例外        |
+
+*** 工具路径
+
+#+begin_example
+Chisel elaborate → FIRRTL → Verilog → Yosys → BTOR2 → SymbiYosys
+#+end_example
+
+SymbiYosys 使用 =assert= / =assume= / =cover= 语法，
+与 SVA 语义一致，property 可直接复用 Layer 2 的 chisel3.assert 内容。
+
+*** 当前状态
+
+*未实现，记录方案备用。* 实现前提：SymbiYosys 工具链在目标设备上配置完成，
+Chisel 生成的 Verilog 通过 Yosys 综合无语法错误。
+
+* 各模块适用测试内容
+
+** SimpleMemIO 接口
+
+*** 接口描述
+
+=SimpleMemIO= 由 =req=（Decoupled，initiator 侧）和 =resp=（Valid，memory 侧）构成，
+分别连接 imem（前端取指）和 dmem（后端 LSU）两路。
+
+#+begin_src scala
+class SimpleMemIO(implicit p: CoreParams) extends Bundle {
+  val req  = Decoupled(new MemReq)          // valid/ready 握手
+  val resp = Flipped(Valid(new MemResp))    // 无背压，单拍有效
+}
+#+end_src
+
+*** 适用测试种类
+
+Layer 1 SVA 动态断言，bind 注入 =TestHarness=。
+
+*** Property 列表
+
+| ID | 名称             | 触发条件                       | 设计意图                                      |
+|----+------------------+--------------------------------+-----------------------------------------------|
+| P1 | req_valid_stable | =valid && !ready= \|=> =valid=   | 握手未完成时 initiator 不能撤 valid           |
+| P2 | req_data_stable  | =valid && !ready= 期间         | addr / cmd / size 在握手挂起期间不可变        |
+| P3 | resp_after_req   | =resp_valid= 出现时            | 必须有对应的 req 已握手，禁止凭空响应         |
+| P4 | no_resp_in_reset | =reset= 有效期间               | 复位期间内存侧不能输出数据                    |
+
+*** 示例
+
+#+begin_src systemverilog
+property req_valid_stable;
+  @(posedge clk) disable iff (reset)
+  (io_req_valid && !io_req_ready) |=> io_req_valid;
+endproperty
+assert property (req_valid_stable);
+
+property req_data_stable;
+  @(posedge clk) disable iff (reset)
+  (io_req_valid && !io_req_ready) |=>
+    $stable(io_req_bits_addr) &&
+    $stable(io_req_bits_cmd)  &&
+    $stable(io_req_bits_size);
+endproperty
+assert property (req_data_stable);
+#+end_src
+
+** FreeList / RenameUnit
+
+*** 模块描述
+
+FreeList 实现：位向量 =is_free=（64 项）+ 双 PriorityEncoder 并发分配。
+每周期最多分配 2 个物理寄存器（=prd_0= / =prd_1=），通过组内 bypass 解决 WAW。
+ROB Walk 期间通过 =rbk_valid= / =rbk_p_rd= 逐项回收。p0 永远不进入分配路径。
+
+*** 适用测试种类
+
+- Layer 2 chisel3.assert（主要手段）
+- Formal 可选扩展（partition invariant 完备性证明）
+- CRV 偏置：RAW 依赖密集序列、WAW 冲突序列
+
+*** Property 列表
+
+| ID | 名称                    | 插入位置       | 检查逻辑                                                    |
+|----+-------------------------+----------------+-------------------------------------------------------------|
+| P5 | no_double_alloc         | =fire= 成立时   | 分配前 =is_free(prd_0)= 和 =is_free(prd_1)= 必须为 true    |
+| P6 | no_double_free          | =rbk_valid= 时  | 回收前 =is_free(rbk_p_rd)= 必须为 false                    |
+| P7 | p0_never_allocated      | =fire= 成立时   | =prd_0 =/= 0.U= 且 =prd_1 =/= 0.U=                         |
+| P8 | freelist_count_monotone | 每周期         | 分配时 free_count 减少，提交/ROB Walk 时 free_count 增加    |
+
+P5/P6 优先级最高：double-alloc 和 double-free 在 difftest 中只表现为
+随机的寄存器值错误，根因难以定位，断言能精确指向出错周期。
+
+*** Formal 扩展目标
+
+partition invariant：任意时刻，每个物理寄存器（p1-p63）恰好存在于
+RAT 映射集合和 FreeList 之一，不能同时出现，不能都不出现。
+
+** ROB
+
+*** 模块描述
+
+环形队列，head/tail 各 =(robBits+1)= 位（=numRobEntries=8=）。
+双路提交：每周期最多提交 2 条指令（=can_commit_0= / =can_commit_1=）。
+ROB Walk 状态机：=s_normal= / =s_walk=，=walk_ptr= 从 tail-1 倒推至 =target_ptr=。
+提交时通过 =commit_free= 将 =stale_p_rd= 归还 FreeList。
+
+*** 适用测试种类
+
+- Layer 2 chisel3.assert
+- Layer 3 Functional Coverage
+- CRV 偏置：ROB 填满后立即触发误预测
+
+*** Property 列表
+
+| ID  | 名称                 | 插入位置             | 检查逻辑                                                        |
+|-----+----------------------+----------------------+-----------------------------------------------------------------|
+| P9  | no_overflow          | 每周期               | =rob_full → !enq.ready=，满载时必须拒绝新入队                  |
+| P10 | walk_terminates      | =s_walk= 状态内      | walk step 计数 ≤ numRobEntries，防止 walk_ptr 越过 head         |
+| P11 | commit_only_complete | =can_commit= 计算处  | =can_commit_0 → rob_complete(head_0)=，禁止提交未执行完的指令  |
+| P12 | head_advances        | 提交后               | =head_new === head_old + commit_count=，禁止 head 异常跳变     |
+
+P10 需要在 rob.scala 中引入一个仅用于断言的 step 计数器，不影响功能逻辑。
+
+*** Functional Coverage
+
+#+begin_src systemverilog
+covergroup rob_cg @(posedge clk);
+  cp_fill: coverpoint rob_fill_level {
+    bins empty = {0};
+    bins low   = {[1:3]};
+    bins high  = {[4:6]};
+    bins full  = {[7:8]};   // numRobEntries = 8
+  }
+  cp_commit: coverpoint commit_count {
+    bins none   = {0};
+    bins single = {1};
+    bins dual   = {2};
+  }
+  cp_walk: coverpoint rbk_active {
+    bins active = {1};
+  }
+  cx_misp_fill: cross cp_fill, mispredict_valid;
+endgroup
+#+end_src
+
+** Issue Queue
+
+*** 模块描述
+
+4 项发射队列，ALU 和 LSU 独立仲裁。
+唤醒：双路 CDB 全扇出匹配，=match_rs1_cdb0= / =match_rs1_cdb1=。
+年龄仲裁：=is_Younger= 基于环形 rob_idx 减法，=now_age = now_idx - head=。
+选择性冲刷：=flush_mispredict= 时保留 older 指令，只清除 younger 推测指令。
+
+*** 适用测试种类
+
+- Layer 2 chisel3.assert
+- Layer 3 Functional Coverage
+- CRV 偏置：rob_idx 绕回附近的 flush 场景
+- Formal 可选扩展（is_Younger 绕回正确性穷举）
+
+*** Property 列表
+
+| ID  | 名称                | 插入位置                  | 检查逻辑                                                       |
+|-----+---------------------+---------------------------+----------------------------------------------------------------|
+| P13 | is_younger_wrap     | =is_Younger= 函数内       | rob_idx 绕回边界时年龄判断结果正确（=rob_idx=0, head=7= 等）   |
+| P14 | flush_clears_young  | =flush_mispredict= 后一拍 | is_Younger 为真的所有 slot，=slot_valid= 下一拍必须清零        |
+| P15 | issued_slot_cleared | issue fire 后一拍         | 发射成功的 slot 下一周期 =slot_valid= 必须为 0，禁止重复发射   |
+
+P13 是全局最高风险 property。=is_Younger= 的环形减法在 =now_idx < head= 时
+依赖无符号下溢，Fibonacci 和 Dhrystone 不能保证触发绕回边界，
+需要专项定向用例（CRV 偏置目标之一）。
+
+*** Functional Coverage
+
+#+begin_src systemverilog
+covergroup issue_cg @(posedge clk);
+  cp_occupancy: coverpoint issue_fill_level {
+    bins one   = {1};
+    bins two   = {2};
+    bins three = {3};
+    bins full  = {4};   // numIssueEntries = 4
+  }
+  cp_wakeup: coverpoint {cdb0_valid, cdb1_valid} {
+    bins cdb0_only = {2'b10};
+    bins cdb1_only = {2'b01};
+    bins dual_cdb  = {2'b11};
+  }
+  cp_flush_nonempty: coverpoint (flush_mispredict && issue_fill_level > 0) {
+    bins active = {1};
+  }
+  cx_wrap_flush: cross cp_flush_nonempty, rob_idx_wrapped;
+endgroup
+#+end_src
+
+*** Formal 扩展目标
+
+穷举所有 =head= / =now_idx= / =target_idx= 组合（各 3-bit，共 512 种），
+证明 =is_Younger= 在所有输入下返回正确的相对年龄。
+
+** 前端（BPU + 取指流水）
+
+*** 设计原则
+
+BPU 未来可能从当前 BTB 升级至 TAGE 或其他多级预测器。
+为保证测试框架对 BPU 演进的开放性，制定以下约束：
+
+*所有 BPU 相关 property 只约束预测接口的输入输出行为，不约束内部存储结构。*
+
+#+begin_example
+正确的抽象层次：
+  若 bpu_update 写入了 pc=X 的 taken=1，
+  则下一次 fetch pc=X 时 pred_taken 应为 1
+
+错误的具体层次（与 BTB 实现耦合，升级后失效）：
+  btb_valid(pc[idx_w+2:3]) === 1 &&
+  btb_tag(pc[idx_w+2:3]) === pc[63:idx_w+3]
+#+end_example
+
+BPU 升级后，只需在现有 covergroup 基础上新增专项 bin，不替换已有 property。
+
+*** 适用测试种类
+
+- Layer 1 SVA 动态断言：redirect 时序（依赖 Frontend IO 端口）
+- Layer 2 chisel3.assert：BPU 更新后行为一致性
+- Layer 3 Functional Coverage：预测命中/未命中分布
+
+*** Property 列表
+
+| ID  | 名称                  | 层次    | 触发条件               | 检查逻辑                                                  |
+|-----+-----------------------+---------+------------------------+-----------------------------------------------------------|
+| P16 | redirect_stops_fetch  | Layer 1 | =redirect_valid= 有效时 | 下一拍 Frontend 不能输出来自旧路径的 fetch packet         |
+| P17 | bpu_update_consistent | Layer 2 | =bpu_update.valid= 后  | 同 PC 下一次预测方向与本次 update 写入的 taken 一致       |
+| P18 | no_pred_without_fetch | Layer 2 | 每周期                 | =pred_taken= 有效当且仅当对应 fetch 请求已发出            |
+
+P16 高优先级：redirect 时序错误会导致错误路径指令进入 Decode，
+在 difftest 中表现为随机的 PC 序列错乱，难以定位根因。
+
+*** Functional Coverage
+
+#+begin_src systemverilog
+covergroup bpu_cg @(posedge clk);
+  cp_pred_outcome: coverpoint {pred_taken, actual_taken} {
+    bins true_pos  = {2'b11};  // 预测跳转，实际跳转
+    bins true_neg  = {2'b00};  // 预测不跳，实际不跳
+    bins false_pos = {2'b10};  // 预测跳转，实际不跳（误预测）
+    bins false_neg = {2'b01};  // 预测不跳，实际跳转（误预测）
+  }
+  cp_mispredict: coverpoint mispredict_valid {
+    bins active = {1};
+  }
+endgroup
+#+end_src
+
+** ALU / LSU
+
+ALU 为纯组合逻辑，所有 RV64I 指令的操作语义通过 riscv-tests 官方测试集
+在系统级间接验证，无需独立模块级断言。
+
+LSU 当前采用保守调度策略（Store Buffer 非空时阻塞 Load），逻辑路径简单，
+系统级测试已充分覆盖。
+
+后续引入 Store-to-Load Forwarding 时，需补充 LSU 专项断言：
+
+- 转发地址匹配时 Load 数据来源于 Store Buffer 而非内存
+- 转发数据宽度（byte/half/word/double）对齐正确
+- 部分地址重叠时回退到保守策略
+
+* 验收标准
+
+** Layer 1 接口层验收门槛
+
+- P1-P4 在 Fibonacci 和 Dhrystone 仿真中零违例
+- imem 和 dmem 两路均完成绑定
+- =bind_top.sv= 通过 Verilator =--assert= 编译无错误
+
+** Layer 2 内部断言验收门槛
+
+- P5-P18 在现有 ChiselTest 测试套件运行中零违例
+- 重新 elaborate 后 Verilator =--assert= 下零违例
+- 违例即视为阻塞性缺陷，不允许带违例合入主分支
+- P10（walk_terminates）的 step 计数器不得影响综合结果，
+  需通过 =synthesis translate_off= 或等效方式在综合时关闭
+
+** Layer 3 覆盖率收敛标准
+
+以下 bin 必须全部达到 100% 才能认定验证充分：
+
+| Covergroup              | Bin                   | 未命中风险                         |
+|-------------------------+-----------------------+------------------------------------|
+| rob_cg.cp_fill          | full (7-8)            | 背压路径和 Walk-under-full 未覆盖  |
+| rob_cg.cp_commit        | dual (2)              | 双路提交核心路径未覆盖             |
+| rob_cg.cx_misp_fill     | full × mispredict=1   | 最极端的 ROB Walk 场景未覆盖       |
+| rob_cg.cp_walk          | active=1              | Walk 路径必须至少触发一次          |
+| issue_cg.cp_wakeup      | dual_cdb (2'b11)      | 双 CDB 同周期唤醒仲裁未覆盖        |
+| issue_cg.cx_wrap_flush  | 命中                  | is_Younger 环绕边界未覆盖          |
+| bpu_cg.cp_pred_outcome  | false_pos + false_neg | 两类误预测路径均须触发             |
+
+空 bin 作为下一轮测试程序编写的直接输入，不追求单纯跑数字。
+
+** 整体验证完成判定
+
+满足以下全部条件时认定当前版本验证完成：
+
+1. Layer 0：difftest 在目标测试集上零错误
+2. Layer 1：P1-P4 零违例，imem 和 dmem 双路绑定完成
+3. Layer 2：P5-P18 零违例，ChiselTest 和 Verilator 双环境均通过
+4. Layer 3：收敛标准表格中所有必须命中 bin 达到 100%
+5. 新增功能必须同步补充对应 Property 和 Coverage bin，
+   不允许功能合入后验证滞后
+
+* 现有测试资产盘点
+
+** 有效资产
+
+| 文件                       | 类型            | 功能                                       | 状态                                |
+|----------------------------+-----------------+--------------------------------------------+-------------------------------------|
+| =benchmarkSpec.scala=      | ChiselTest      | Dhrystone 运行 + IPC 采集，tohost 驱动 halt | 可用，IPC 数据不可信（见缺陷项）    |
+| =SystemUnitTest.scala=     | ChiselTest      | Fibonacci 程序运行 + debug_mem 断言        | 可用，无 halt 机制，固定步进 200 拍 |
+| =testHarness.scala=        | Chisel 仿真顶层 | 1MB 仿真内存 + tohost 机制 + IPC 探针      | 可用，是 SV 层 bind 的目标模块      |
+| =SystemTop.scala=          | Chisel 仿真顶层 | MockIMem（256 项 ROM）+ MockDMem（16 槽）  | 可用，供 SystemUnitTest 使用        |
+| =scripts/run_difftest.sh=  | Shell           | ELF → hex → DUT 仿真 → Spike 对比四步流程 | 可用，未集成进 mill test            |
+| =scripts/difftest.py=      | Python          | COMMIT log 逐行对比 DUT vs Spike           | 可用                                |
+| =scripts/gen_spike_log.sh= | Shell           | 调用 Spike 生成规范化参考日志              | 可用，依赖 spike 在 PATH            |
+| =scripts/normalize_*.py=   | Python          | DUT / Spike 日志格式规范化                 | 可用                                |
+
+** 禁用资产
+
+三个单元测试文件被手动改名为 =_disable= 后缀，模块重构后接口不兼容：
+
+| 文件                    | 原覆盖目标             | 当前状态                     |
+|-------------------------+------------------------+------------------------------|
+| =ISStest.scala_disable= | Issue Queue 唤醒与仲裁 | 接口已变更，直接启用编译失败 |
+| =DUtest.scala_disable=  | Dispatch 单元          | 同上                         |
+| =ROBtest.scala_disable= | ROB 提交与回滚         | 同上                         |
+
+这三个模块对应 Layer 2 断言优先级最高的区域。
+建议在 Layer 2 chisel3.assert 插入完成后，
+按当前接口重写并重新激活，而不是修复旧文件。
+
+** 2026-11-19 更新(以此为准,覆盖上面三张表)
+- 已删除:=benchmarkSpec.scala=、=SystemUnitTest.scala=、=SystemTop.scala=(依赖 chiseltest,不再维护)。
+- 新增:=src/test/scala/MyCPU/isa/IsaSpec.scala=(ChiselSim,一次编译跑 riscv-tests,结果写 =sim-out/isa-result.txt=)、=scripts/build_isa_hex.sh=。
+- =testHarness.scala= 已重构:原 =TestHarness= 改名 =SimSoc=,外层新 =TestHarness= 提供软复位;=minstret= 已接入 =core.io.commit_count=。
+- 仍为禁用:=ISStest/DUtest/ROBtest.scala_disable=,接口仍不兼容,本文的建议(插入 Layer 2 断言后按当前接口重写)仍然有效。
+- scripts 下的离线 difftest(=run_difftest.sh= 等)未重新验证,标"可用"的说法以 11-12 为准。
+
+** 已知缺陷(11-12 的记录,下面三项的现状)
+- =minstret= 占位:*已修复*(接入 =commit_count=)。
+- =benchmarkSpec.scala= 路径硬编码:*随文件删除而消失*。
+- =MyCoreTop.sv= 为空:*已不成立*,=make sv= 会生成到 =build/=(仓库根目录另有历史生成物,不要手改)。
+
+| 位置                      | 问题                                                      | 影响                          |
+|---------------------------+-----------------------------------------------------------+-------------------------------|
+| =testHarness.scala= L114  | =minstret= 每周期 +1 占位，未接入 =core.io.commit_count=  | 所有 IPC 数据等于周期数，失真 |
+| =benchmarkSpec.scala= L24 | hex 路径硬编码为 =/home/nalchr/...= 绝对路径              | 换机即编译失败                |
+| =MyCoreTop.sv=            | 文件为空（0 行），需重新 elaborate 生成                   | SV 层 bind 的前提条件         |

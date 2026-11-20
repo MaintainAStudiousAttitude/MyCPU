@@ -28,6 +28,11 @@ extends Bundle
     val wb_lsu_pdst  = Input(UInt(p.pRegBits.W))
     val wb_lsu_data  = Input(UInt(p.xLen.W))
 
+    // CSR 提交点写回 rd
+    val wb_csr_valid = Input(Bool())
+    val wb_csr_pdst  = Input(UInt(p.pRegBits.W))
+    val wb_csr_data  = Input(UInt(p.xLen.W))
+
     val debug_commit_req_p_rd = Input(Vec(p.decodeWidth, UInt(p.pRegBits.W)))
     val debug_commit_resp_data = Output(Vec(p.decodeWidth, UInt(p.xLen.W)))
 }
@@ -45,7 +50,9 @@ class PRF(implicit p: CoreParams) extends Module {
     Mux(req_rs === 0.U, 0.U,
       Mux(io.wb_alu_valid && io.wb_alu_pdst === req_rs, io.wb_alu_data,
         Mux(io.wb_lsu_valid && io.wb_lsu_pdst === req_rs, io.wb_lsu_data,
-          regfile(req_rs) // 如果都没有正在写入的新数据，才老老实实读旧寄存器
+          Mux(io.wb_csr_valid && io.wb_csr_pdst === req_rs, io.wb_csr_data,
+            regfile(req_rs) // 如果都没有正在写入的新数据，才老老实实读旧寄存器
+          )
         )
       )
     )
@@ -79,6 +86,10 @@ class PRF(implicit p: CoreParams) extends Module {
   // 假设 ALU 和 LSU 不会在同一周期写同一个寄存器 (OoO 逻辑保证了物理寄存器只会写一次)
   when(io.wb_lsu_valid && io.wb_lsu_pdst =/= 0.U) {
     regfile(io.wb_lsu_pdst) := io.wb_lsu_data
+  }
+
+  when(io.wb_csr_valid && io.wb_csr_pdst =/= 0.U) {
+    regfile(io.wb_csr_pdst) := io.wb_csr_data
   }
   /*
   for (w <- 0 until p.decodeWidth) {

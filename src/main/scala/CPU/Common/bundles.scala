@@ -34,6 +34,26 @@ extends Bundle
   val l_rd   = UInt(5.W)
   val p_rd   = UInt(p.pRegBits.W)
   val rf_wen = Bool()
+  val wdata  = UInt(p.xLen.W)
+}
+
+class StoreDebug(implicit p: CoreParams)
+extends Bundle
+{
+  val valid = Bool()
+  val addr  = UInt(p.xLen.W)
+  val data  = UInt(p.xLen.W)
+  val size  = UInt(2.W)
+}
+
+// 异常信息:从 ROB 流向 CSR 文件写入 mepc/mcause/mtval
+class ExcInfo(implicit p: CoreParams)
+extends Bundle
+{
+  val valid = Bool()
+  val cause = UInt(p.xLen.W)
+  val pc    = UInt(p.xLen.W)
+  val tval  = UInt(p.xLen.W)
 }
 
 class CDBIO(implicit p: CoreParams)

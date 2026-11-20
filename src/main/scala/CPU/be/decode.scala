@@ -103,6 +103,22 @@ object DecodeTables
     val SRLW  = BitPat("b0000000_?????_?????_101_?????_0111011")
     val SRAW  = BitPat("b0100000_?????_?????_101_?????_0111011")
 
+    // ==========================================
+    // 8. SYSTEM / MISC-MEM
+    // ==========================================
+    val CSRRW  = BitPat("b????????????_?????_001_?????_1110011")
+    val CSRRS  = BitPat("b????????????_?????_010_?????_1110011")
+    val CSRRC  = BitPat("b????????????_?????_011_?????_1110011")
+    val CSRRWI = BitPat("b????????????_?????_101_?????_1110011")
+    val CSRRSI = BitPat("b????????????_?????_110_?????_1110011")
+    val CSRRCI = BitPat("b????????????_?????_111_?????_1110011")
+    val ECALL  = BitPat("b000000000000_00000_000_00000_1110011")
+    val MRET   = BitPat("b001100000010_00000_000_00000_1110011")
+    // FENCE 族指令: fence 和 fence.i
+    // fence.i 会走 CSR 路径在 ROB 提交点串行执行,实现内存序与指令同步
+    val FENCE  = BitPat("b????????????_?????_000_?????_0001111")
+    val FENCEI = BitPat("b????????????_?????_001_?????_0001111")
+
     /*val table: Array[(BitPat, List[Data])] = Array(
         //LEGAL, FU_TYPE, ALU_OP, OP1_SEL, OP2_SEL, RF_WEN, USE_RS1, USE_RS2, IMM_SEL, MEM_CMD, MEM_SIZE, MEM_SIGNED, IS_W
         ADD -> List(Y, FC_ALU.U, ALU_ADD.U, OP1_RS1.U, OP2_RS2.U, Y, Y, Y, IS_N.U, MC_X.U, MT_X.U, X, N),
@@ -178,7 +194,29 @@ object DecodeTables
         SUBW  -> List(Y, FC_ALU.U, ALU_SUB.U,  OP1_RS1.U,  OP2_RS2.U, Y,      Y,       Y,       IS_N.U,  MC_X.U,   MT_X.U,   X,          Y),
         SLLW  -> List(Y, FC_ALU.U, ALU_SLL.U,  OP1_RS1.U,  OP2_RS2.U, Y,      Y,       Y,       IS_N.U,  MC_X.U,   MT_X.U,   X,          Y),
         SRLW  -> List(Y, FC_ALU.U, ALU_SRL.U,  OP1_RS1.U,  OP2_RS2.U, Y,      Y,       Y,       IS_N.U,  MC_X.U,   MT_X.U,   X,          Y),
-        SRAW  -> List(Y, FC_ALU.U, ALU_SRA.U,  OP1_RS1.U,  OP2_RS2.U, Y,      Y,       Y,       IS_N.U,  MC_X.U,   MT_X.U,   X,          Y)
+        SRAW  -> List(Y, FC_ALU.U, ALU_SRA.U,  OP1_RS1.U,  OP2_RS2.U, Y,      Y,       Y,       IS_N.U,  MC_X.U,   MT_X.U,   X,          Y),
+
+        // 9. CSR: 经 ALU 口读出操作数 (op1|op2), 提交点才真正访问 CSR 文件
+        //    寄存器形式: op1=rs1, op2=0;  立即数形式: op1=0, op2=zimm
+        CSRRW  -> List(Y, FC_CSR.U, ALU_OR.U, OP1_RS1.U,  OP2_ZERO.U, Y, Y, N, IS_N.U, MC_X.U, MT_X.U, X, N),
+        CSRRS  -> List(Y, FC_CSR.U, ALU_OR.U, OP1_RS1.U,  OP2_ZERO.U, Y, Y, N, IS_N.U, MC_X.U, MT_X.U, X, N),
+        CSRRC  -> List(Y, FC_CSR.U, ALU_OR.U, OP1_RS1.U,  OP2_ZERO.U, Y, Y, N, IS_N.U, MC_X.U, MT_X.U, X, N),
+        CSRRWI -> List(Y, FC_CSR.U, ALU_OR.U, OP1_ZERO.U, OP2_IMM.U,  Y, N, N, IS_Z.U, MC_X.U, MT_X.U, X, N),
+        CSRRSI -> List(Y, FC_CSR.U, ALU_OR.U, OP1_ZERO.U, OP2_IMM.U,  Y, N, N, IS_Z.U, MC_X.U, MT_X.U, X, N),
+        CSRRCI -> List(Y, FC_CSR.U, ALU_OR.U, OP1_ZERO.U, OP2_IMM.U,  Y, N, N, IS_Z.U, MC_X.U, MT_X.U, X, N),
+
+        // ecall / mret: 第一步只译码, 同走 FC_CSR; 第二步由 ROB 按 inst 区分
+        ECALL  -> List(Y, FC_CSR.U, ALU_OR.U, OP1_ZERO.U, OP2_ZERO.U, N, N, N, IS_N.U, MC_X.U, MT_X.U, X, N),
+        MRET   -> List(Y, FC_CSR.U, ALU_OR.U, OP1_ZERO.U, OP2_ZERO.U, N, N, N, IS_N.U, MC_X.U, MT_X.U, X, N),
+
+        // FENCE: 按 nop (addi x0,x0,0) 处理
+        FENCE  -> List(Y, FC_ALU.U, ALU_ADD.U, OP1_ZERO.U, OP2_ZERO.U, N, N, N, IS_N.U, MC_X.U, MT_X.U, X, N),
+        // FENCE.I: 走 FC_CSR 路径,在 ROB 提交点串行执行
+        // - 功能单元设为 FC_CSR,但不做实际的 CSR 读写
+        // - ROB 检测到 fence.i 时,等 committed store queue 排空
+        // - 排空后重定向到 pc+4,冲刷前端已取指令,确保后续取指看到新代码
+        // - 与 CSR 指令复用串行提交机制,但无架构状态变化
+        FENCEI -> List(Y, FC_CSR.U, ALU_ADD.U, OP1_ZERO.U, OP2_ZERO.U, N, N, N, IS_N.U, MC_X.U, MT_X.U, X, N)
     )
 }
 
@@ -249,7 +287,8 @@ with MyCPU.common.constants.RISCVConsts
             IS_S.U -> ImmS(inst),
             IS_B.U -> ImmB(inst),
             IS_U.U -> ImmU(inst),
-            IS_J.U -> ImmJ(inst)
+            IS_J.U -> ImmJ(inst),
+            IS_Z.U -> inst(19, 15)
         )).asUInt
         uop.imm := imm_generated
 
@@ -281,10 +320,11 @@ with MyCPU.common.constants.RISCVConsts
 
         uop.rob_idx := 0.U
 
+        // 异常: 非法指令的 cause=2 (Illegal instruction)
         uop.exception := !ctrl.LEGAL
-        uop.exc_cause := 0.U(p.xLen.W)
+        uop.exc_cause := Mux(!ctrl.LEGAL, 2.U(p.xLen.W), 0.U(p.xLen.W))
 
-        uop.pred_taken  := pred_taken 
+        uop.pred_taken  := pred_taken
         uop.pred_target := pred_target
 
         uop

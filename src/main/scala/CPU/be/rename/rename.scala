@@ -15,7 +15,11 @@ extends Bundle
 
     val commit_free = Flipped(Vec(p.decodeWidth, Valid(UInt(p.pRegBits.W))))
 
-    val cdb = Flipped(Vec(2, Valid(new CDBIO))) 
+    val cdb = Flipped(Vec(2, Valid(new CDBIO)))
+
+    // CSR 提交点写回: 清忙位 (CSR 的 CDB p_rd 恒为 0, 靠这里清)
+    val csr_wb_valid = Input(Bool())
+    val csr_wb_pdst  = Input(UInt(p.pRegBits.W))
 
     val rbk_active = Input(Bool())
     val rbk_valid = Input(Bool())
@@ -138,7 +142,8 @@ extends Module
 
         val is_done_cdb0 = cdb0_v && (cdb0_p === i.U)
         val is_done_cdb1 = cdb1_v && (cdb1_p === i.U)
-        val is_done = is_done_cdb0 || is_done_cdb1
+        val is_done_csr  = io.csr_wb_valid && (io.csr_wb_pdst === i.U)
+        val is_done = is_done_cdb0 || is_done_cdb1 || is_done_csr
 
         val is_rbk_free = io.rbk_valid && (io.rbk_p_rd === i_U)
 

@@ -1,0 +1,412 @@
+#+TITLE: M 态特权级构建进度与设计笔记
+#+DATE: 2026-11-17
+#+STARTUP: overview
+
+* 状态
+- 范围已审核通过,见 =docs/m-mode-scope.org=(目标测试、CSR 清单、占位 CSR 的做法)。
+- *2026-11-19:阶段一 rv64ui-p 实测 42/53 通过*。CSR、ecall/mret trap、测试基础设施均已编译并验证;
+  11 个失败都不在特权级路径上,分三类,见末尾"阶段一测试结果(2026-11-19)"一节。
+- 早先的设计讨论见下文;方案与已实现内容见"2026-11-18 更新"和"第一步实施记录"两节;
+  ecall/mret trap 与测试基础设施见"2026-11-19:ecall/mret trap 与测试基础设施"一节。
+- 开发流程:每个文件先给 diff,用户审核通过后才写入;编译和测试由用户进行。
+
+** 进度总览(2026-11-19 统计)
+| 里程碑                                         | 日期        | 状态                                   |
+|------------------------------------------------+-------------+----------------------------------------|
+| 范围文档审核通过                               | 11-17       | 完成                                   |
+| 串行方案确认与第一步设计                       | 11-18       | 完成                                   |
+| 第一步 RTL:译码、CSR 文件、提交点读写          | 11-18 写入  | 11-19 编译并验证                       |
+| ecall/mret trap(写 mepc/mcause、跳 mtvec/mepc)  | 11-19       | 写入并验证                             |
+| 测试基础设施(IsaSpec、hex 脚本、软复位、结果文件) | 11-19       | 完成并验证                             |
+| rv64ui-p 首次全量                              | 11-19       | *42/53 通过*,11 个失败(A 4、B 6、C 1)  |
+| 阶段一收尾(修 A/B/C)                           | -           | 未开始                                 |
+| 阶段二(rv64mi、真正的异常、修异常冲刷)         | -           | 未开始                                 |
+| 针对 M 态的 difftest 改动                      | -           | 未开始                                 |
+- difftest(=diff-test/=)最近一次运行是 11-17 16:04(=rc=0=,118 条提交),早于所有 CSR 改动;
+  =build/CsrFile.sv= 是 11-19 重新生成的,但 Verilator 二进制没有随之重编(按文件时间推断)。
+  Spike 适配器的 ISA 仍是 ="RV64I"=,不能直接比对 CSR 程序。详见 =difftest-cpu-debug-notes.org=。
+- 阅读提示:本文按时间追加,*越靠后越新*。标【历史】的章节是当时的设计讨论,已被后面的实施取代,保留作为设计过程。
+
+* 已确认(来自范围文档)
+| 项目             | 决定                                                      |
+|------------------+-----------------------------------------------------------|
+| 特权级           | 只做 M 态                                                 |
+| CSR 执行方式     | 提交点串行执行,不做推测                                  |
+| =mhartid=        | 固定 0                                                    |
+| 地址未对齐异常   | 第一阶段不做                                              |
+| 占位 CSR         | 读写保持、无副作用,只为让启动序列不陷入 trap             |
+| 第一阶段目标测试 | =rv64ui-p-*= 除 =ma_data= 外的 53 个                       |
+| =fence_i=        | 先放进 53 个里,失败再单独处理                            |
+
+* 【历史】现有 RTL 里与 M 态相关的情况(读代码得到,11-17 时的状态)
+注:解码表已加入 SYSTEM/FENCE,=FC_CSR= 已使用,CSR 与 trap 通路已建立;以下是改动之前的情况。
+- =decode.scala:284=:=uop.exception := !ctrl.LEGAL=,是唯一的异常来源,=exc_cause= 只给 0。
+- 解码表里没有 =SYSTEM=(=1110011=)和 =FENCE=(=0001111=),所以 =csrr*=、=ecall=、=mret= 现在都是非法指令。
+- =Const.scala= 里 =FC_CSR = 4=、=FC_SZ = 6= 已存在但没被使用,不需要新增功能单元编码。
+- 现有发射口只有两个:ALU(=cdb(0)=,同时处理分支)和 LSU(=cdb(1)=)。没有 CSR 单元。
+- =be-pipeline.scala:122=:异常冲刷时 =redirect_pc= 被写成 0,没有 =mtvec= 或 =mepc= 路径。
+- 提交时 =rob_pc(head)= 是出错指令的 PC,可以直接用作 =mepc=。
+
+* 【历史】核心设计问题:CSR 指令怎么走流水线
+注:最终采用"提交后冲刷重取"(见"2026-11-18 更新"),没有采用下面的"派发门控"折中。
+CSR 指令既要读寄存器(=csrrw rd, csr, rs1=),又要写 =rd=,还要在提交点执行。比较了三条路:
+
+| 方案 | 做法                                                       | 优点                       | 缺点                                                                 |
+|------+------------------------------------------------------------+----------------------------+----------------------------------------------------------------------|
+| A    | 经 ALU 读 =rs1=,记进 ROB,提交时在头部访问 CSR 并回写 =rd= | 符合"提交点串行"           | =rd= 的物理寄存器在重命名阶段已分配,后续指令会等它;提交时补写回要占 CDB,而 CDB 两条都被占用 |
+| B    | 发射时直接读写 CSR 文件                                    | 简单                       | 违背"提交点串行"的决定,推测路径会改写 CSR,不安全                    |
+| C    | CSR 指令放行前排空流水线,执行完再放行后续指令              | 最安全                     | 要加派发阻塞逻辑                                                     |
+
+** 倾向的折中(待确认)
+在 A 的基础上加限制:CSR 指令派发时要求 ROB 为空,并且在它提交前拦住后续指令。
+这样后续指令还没进入流水线,不存在"等待 =rd= 唤醒"的问题,提交时直接写 PRF,不需要抢 CDB。
+代价是 CSR 指令前后各有一次排空;启动序列里 CSR 只有几十次,可以接受。
+
+* 【历史】第一步拟改动清单(基于派发门控方案,已被取代)
+注:实际实现见"第一步改动清单"与"第一步实施记录"。
+1. 译码(=decode.scala=)
+   - 在 =DecodeTables= 增加 =SYSTEM= 和 =FENCE= 的 =BitPat=。
+   - CSR 指令:=fu_code = FC_CSR=,=rf_wen = Y=;寄存器形式 =use_rs1 = Y=,立即数形式为 N,=uimm = inst(19,15)=。
+   - =ecall=、=mret=:同属 CSR 类,=rf_wen = N=。
+   - =fence=:当作 nop,=rf_wen = N=。
+2. 派发门控(=be-pipeline.scala=)
+   - CSR 类指令在 ROB 非空时不放行。
+   - 放行后用一个"CSR 在飞行中"的标志拦住后续指令,直到它提交。
+3. CSR 文件(新模块)
+   - 有语义:=mtvec=、=mepc=、=mcause=、=mtval=、=mstatus=(最少字段)、=mscratch=、=misa=(读固定值、写忽略)、=mhartid=(读 0)。
+   - 占位:=mie=、=medeleg=、=mideleg=、=satp=、=stvec=、=pmpaddr0=、=pmpcfg0=、=mnstatus=,读写保持。
+   - 接口:CSR 地址、操作类型、写数据,返回旧值。
+4. 提交点执行(=rob.scala= 及顶层)
+   - ROB 头部是已完成的 CSR 指令时访问 CSR 文件,把旧值作为 =rd= 的结果写回。
+
+第一步 *只做译码、CSR 文件和提交点读写*。=ecall=、=mret=、trap 的重定向放到下一步。
+
+* difftest 需要同步的改动(仍然有效,尚未开始)
+- Spike 的 ISA 字符串要带 =zicsr=(当前适配器是 ="RV64I"=)。是否真的需要显式加,尚未核实。
+- 提交事件要增加:是否触发 trap、=mcause=、CSR 写回值。
+- 现有结束判定是"store 到 =tohost="。测试的结束动作是 =ecall= 进入 =trap_vector= 之后再写 =tohost=,
+  这个判定在新流程下是否仍然成立,要确认。
+- 测试 ELF 是 =-march=rv64g= 编译的,Spike 的 ISA 字符串也要能解析它们。
+
+* 【历史】待确认(11-18 已得到答复)
+注:两个问题的结论是"提交后冲刷重取"与"第一步只做译码、CSR 文件、提交点读写",见"2026-11-18 更新"。
+1. 是否采用"CSR 派发时要求 ROB 为空,并拦住后续指令"的折中方案。
+2. 第一步是否只做译码、CSR 文件和提交点读写,把 =ecall=、=mret=、trap 重定向放到下一步。
+
+* 待查(11-18 的调研已解决大部分,剩余项见标注)
+注:PRF 写口、重定向通路、ROB 与 s_walk 的交互已在 11-18 解决;下面两项仍未决:=fence_i= 与前端预取队列(测试实测失败,见 C 类),riscv-arch-test 尚未导入。
+- PRF 有几个写口,提交点如何给 =rd= 写回。目前只看到 =wb_alu_*= 和 =wb_lsu_*= 两个写口;
+  如果没有空闲口,提交点写回需要借用 ALU 的口并仲裁。这一点没有确认。
+- =ecall=、=mret= 的重定向如何并入现有的 =redirect_valid= 通路(现在 =redirect_pc= 在异常时是 0)。
+- CSR 串行执行时 ROB 头部等待排空的具体条件,以及与分支回滚(=s_walk=)的交互。
+- =rv64ui= 的 53 个测试是否碰到 M/A 扩展指令,没有逐个核对。
+- =fence_i= 与前端预取队列的关系:没有 icache,但前端队列可能持有旧指令,是否需要在 =fence.i= 时冲刷。
+- riscv-arch-test 还没有导入,它对 CSR 和特权级的最低要求未知。
+
+* 测试集位置(便于下次接续)
+- 源码:=/home/nalchr/IC/riscv-tests=
+- 安装结果:=/home/nalchr/riscv/target/share/riscv-tests/isa=(ELF 和 =.dump=)
+- 环境头文件:=/home/nalchr/IC/riscv-tests/env/p/riscv_test.h=
+- 链接脚本:=/home/nalchr/IC/riscv-tests/env/p/link.ld=,地址 =0x80000000=,=tohost= 在 =0x80001000=
+
+* 【历史】下一步(11-17 当时)
+1. 用户确认上面两个问题。
+2. 只读查 PRF 写口和重定向通路。
+3. 给出第一步每个文件的具体代码,审核后再写入。
+4. 先用只含 =csrr=、=csrw= 的最小汇编程序走 difftest,再逐个跑 =rv64ui-p-*=。
+
+* 2026-11-18 更新:方案确认与第一步设计(已审核并实现)
+** 已确认
+1. 串行方式 = *提交后冲刷重取*:CSR/SYSTEM 指令照常派发,经 ALU 口读 =rs1=,到 ROB 头部时在提交点访问 CSR 文件,
+   提交后复用 =s_walk= 回滚它后面的所有指令,前端重定向到 =pc+4=(第二步:ecall/异常 -> =mtvec=,=mret= -> =mepc=)。
+   不做派发门控,因此不用处理"同一派发组两条指令"的问题。
+2. 第一步范围 = 译码 + CSR 文件 + 提交点读写。ecall/mret/trap 放第二步,但"提交后冲刷"通路第一步就要建好。
+** 调研结论(只读)
+- PRF 只有 =wb_alu= 和 =wb_lsu= 两个写口,没有空闲口 -> 需要新增第 3 个写口(CSR 提交写回),
+  PRF 是寄存器数组,加口没有结构问题。
+- Rename 的 =busy_table= 只靠两条 CDB 清忙位。CSR 的 =rd= 在提交时才写回,必须也给 Rename 一个"CSR 写回"
+  输入清忙位,否则回滚后重取的消费者会永远等 =p_rd=。
+- Issue 只把 =FC_ALU/FC_BRU= 送 ALU 口、=FC_MEM= 送 LSU 口(=issue.scala:84-86=)。=FC_CSR= 现在没有出口,要并入 ALU 口。
+- *现有异常冲刷是坏的*:=rob.flush_pipeline= 拉高后,ROB 头部不前进、不回滚、RAT 与空闲链表不恢复,
+  下一拍仍是同一个异常项,会每拍重复冲刷。第二步做 trap 必须一并修,本方案的回滚通路正好解决这个问题。
+- ROB 的 =rob_exc= 在派发时取自 =uop.exception=,所以非法指令不经 CDB 也会带异常标志到头部。
+** 第一步改动清单
+1. =decode.scala=
+   - 新增 BitPat:=CSRRW/CSRRS/CSRRC/CSRRWI/CSRRSI/CSRRCI=(opcode =1110011=,funct3 =001/010/011/101/110/111=)、
+     =ECALL/MRET=(第一步只译码,标 =FC_CSR=,=rf_wen=N=)、=FENCE/FENCE.I=(opcode =0001111=,按 nop:=FC_ALU= + =rf_wen=N= + =ALU_ADD= 加 0)。
+   - CSR 寄存器形式:=FC_CSR=,=OP1_RS1=,=USE_RS1=Y=,=RF_WEN=Y=;立即数形式:=OP1_ZERO= + =OP2_IMM=,
+     =uop.imm = zext(inst[19:15])=(CSR 指令的 imm 单独生成,不走 =IS_*= 表)。
+   - =br_type= 保持 0。
+2. =issue.scala=:=is_alu_type= 增加 =FC_CSR=。
+3. =alu.scala=:=FC_CSR= 时 =alu_out = op1 | op2=(寄存器形式 op2 为 0,立即数形式 op1 为 0,即得到"写入操作数"),
+   =cdb.p_rd := 0=(不写 PRF、不唤醒),数据照常进 =rob_result=。
+4. 新模块 =be/csr.scala= (=CsrFile=)
+   - 输入:=addr(12)=、=op(RW/RS/RC)=、=operand=、=wen=(RS/RC 且 rs1 索引或 uimm 为 0 时不写)、=fire=。
+   - 输出:=rdata=(旧值,组合读)。=fire= 时同拍更新。
+   - 有语义:=mtvec / mepc / mcause / mtval / mstatus(最少字段) / mscratch / misa(读固定值) / mhartid(读 0)=。
+   - 占位(读写保持):=mie / medeleg / mideleg / satp / stvec / pmpaddr0 / pmpcfg0 / mnstatus=。
+   - 未知地址:第一步读 0、写忽略;第二步改成非法指令异常(=rv64mi-p-csr= 会用到)。
+5. =rob.scala=
+   - 新增 =rob_is_csr=(派发时由 =fu_code === FC_CSR= 得到)。
+   - =csr_fire = can_commit_0 && rob_is_csr(head_0) && !u0_exc && !is_walking=。
+   - =csr_fire= 时:=commit_count=1=(=can_commit_1= 要加 =!u0_is_csr=);=enq.ready= 拉低;
+     置 =state := s_walk=,=target_ptr := head=(CSR 项自己保留,与它同拍提交,回滚结束时 =tail := head+1= 恰好等于新 head,ROB 为空);
+     =csr_fire= 优先于 =br_res= 的回滚触发。
+   - 输出 =csr_cmd=(addr = =inst[31:20]=、funct3、operand = =rob_result=、wen、fire)、=csr_redirect_valid / csr_redirect_pc(=pc+4=)。
+   - CSR 的 =debug_commit.wdata= 取 CSR 旧值(不是 =rob_result=)。
+6. =be-pipeline.scala=
+   - 例化 =CsrFile=,接 =rob.csr_cmd=,旧值回送 ROB。
+   - 新增 PRF 第 3 写口 =wb_csr_*=(=p_rd= = =rob_p_rd(head)=,仅 =rf_wen= 且 =p_rd≠0=);Rename 新增同源的 =csr_wb= 输入清忙位。
+   - 杀伤:=issue.flush_mispredict / mispredict_rob_idx= 和 LSU 同名信号,在 =csr_fire= 时用"=head_idx= 作分支"复用(younger 即全部后继)。
+   - 重定向:=io.redirect_valid := csr_redirect_valid || alu.br_redirect || rob.flush_pipeline=,=redirect_pc= 里 CSR 优先。
+7. 测试:最小汇编(=csrw mtvec=、=csrr mhartid=、=csrrs= 之后接若干 ALU 指令,验证重取后寄存器和流水线不乱)先行,
+   再进 =rv64ui-p-*=。(注:当时测试依赖 chiseltest,现已删除并改为 ChiselSim 的 =IsaSpec=,见"测试基础设施"一节。)
+** 已知风险(审核时请留意)
+- 冲刷与 =alu.br_redirect= 同拍时,CSR 重定向必须胜出(younger 分支的误预测不应生效)。
+- ALU/RegRead 流水里还有被杀指令的在途结果,其行为与现有分支误预测路径一致,没有新增处理。
+- ROB 在误预测当拍仍会 alloc(=tail += 2=),随后被 =tail := target+1= 覆盖,但 Rename 在这一拍重命名了的那两条没有被回滚。
+  这是现有分支回滚路径上疑似已有的隐患,不是本次引入;CSR 冲刷当拍我通过拉低 =enq.ready= 规避。需要另行确认是否要修。
+** 下一步(已完成)
+设计已审核,按 1->6 逐个写入。
+
+* 第一步实施记录(2026-11-18 写入;2026-11-19 已编译并通过验证)
+** 已写入的改动
+| 文件                        | 改动                                                                                         |
+|-----------------------------+----------------------------------------------------------------------------------------------|
+| =Common/Const.scala=        | 新增 =IS_Z = 7=(CSR zimm)                                                                  |
+| =be/decode.scala=           | 新增 CSRRW/S/C、CSRRWI/SI/CI、ECALL、MRET、FENCE、FENCEI 的 BitPat 与译码表条目;立即数生成加 =IS_Z -> inst(19,15)= |
+| =be/issue/issue.scala=      | =is_alu_type= 加入 =FC_CSR=,CSR 走 ALU 口                                                  |
+| =be/excuUnit/alu.scala=     | =op2= 加 =OP2_ZERO -> 0=;=is_csr= 时 =cdb.p_rd := 0=                                       |
+| =be/csr.scala=(新)         | =CsrAddr=、=CsrOp=、=CsrCmd=、=CsrFile=                                                    |
+| =be/rob/rob.scala=          | =rob_is_csr=、=csr_fire=、CSR 单独占 slot 0 提交、=enq.ready= 门控、复用 =s_walk= 回滚、=csr_*= 端口 |
+| =be/prf.scala=              | 第 3 写口 =wb_csr_*=,=forwardRead= 增加旁路                                                |
+| =be/rename/rename.scala=    | =csr_wb_valid/pdst= 清忙位                                                                   |
+| =be/be-pipeline.scala=      | 例化 =CsrFile=、PRF/Rename 的 CSR 写回、杀伤信号并入 =csr_fire=、重定向 CSR 优先            |
+** 实现的行为
+- CSR 指令经 ALU 口算出写入操作数(=op1|op2=:寄存器形式 =rs1|0=,立即数形式 =0|zimm=),进 =rob_result=;CDB 的 =p_rd= 为 0,不写 PRF、不唤醒。
+- ROB 头部是已完成的 CSR 指令时(=csr_fire=):
+  1. 同拍读写 CSR 文件,旧值写回 =rd=(PRF 第 3 口)并清 Rename 忙位;
+  2. 该指令单独提交(=commit_count=1=),=enq.ready= 拉低;
+  3. =s_walk= 回滚其后所有指令(=target_ptr = head=,CSR 项保留,回滚结束时 ROB 为空);
+  4. Issue 和 LSU 以 =rob_head_idx= 为基准杀伤全部年轻指令;
+  5. 前端重定向到 =pc+4=,优先于 ALU 的分支重定向。
+- =debug_commit(0).wdata= 在 CSR 提交时取 CSR 旧值。
+- CSR 文件:=mstatus=(仅 MIE bit3、MPIE bit7 可写,MPP 恒 =11=)、=misa=(=0x8000000000000100=)、=mtvec=(清 bit1)、
+  =mepc=(清低 2 位)、=mscratch / mcause / mtval=、=mhartid=(0);占位(读写保持):=mie / medeleg / mideleg / satp / stvec / pmpcfg0 / pmpaddr0 / mnstatus=;
+  未知地址读 0、写忽略。
+- =ecall / mret= 第一步只译码:=funct3=0= 使 =op=0、wen=false=,表现为"一次冲刷后继续 pc+4",不是真实 trap。
+** 为什么回滚期间不会有分支结果(设计依据)
+RegRead、Rename 都没有寄存器级,Issue -> RegRead -> ALU 是组合通路。=csr_fire= 当拍 Issue 收到 =flush_mispredict=,
+=slot_ready= 里的 =real_valid= 排除了年轻指令,它们不会再发射;因此回滚期间没有 =br_res=。
+这点很重要:回滚期间 =head= 已前移到 =target+1=,=is_older= 会恒为真,任何 =br_res= 进来都会把回滚目标改乱。
+** 已知隐患与未处理项
+- 误预测当拍 ROB 仍会 alloc(=tail += 2=)而 Rename 已重命名这两条,没有被回滚。属于现有分支回滚路径的疑似隐患,
+  非本次引入;CSR 冲刷当拍已通过 =enq.ready= 规避。待另行确认是否要修。
+- 在途的年轻 load/ALU 结果写回已被回滚并可能重新分配的 ROB 项,与现有分支误预测路径同类,没有新增处理。
+- =debug_rob_inst= 现在被 CSR 逻辑用作功能数据(取 CSR 地址和 funct3),名字有误导,全部 RTL 完成后统一改名。
+- 只读 CSR(地址高 2 位 =11=)被写、未知 CSR 地址:第一步忽略,第二步改为非法指令异常。
+- 占位 CSR 与 Spike 只有 M 态时的行为不同(Spike 访问 medeleg/mideleg/satp/stvec 会 trap),
+  difftest 时启动序列的提交流会不一致,届时让 Spike 带上这些 CSR 或在比对时跳过启动阶段。
+- 已发现并记录的既有问题:异常冲刷(=flush_pipeline=)不回滚、不前进 head、不恢复 RAT,第二步一并修。
+** 下一步
+1. (已完成)用户编译,未出现需要记录的编译问题,CSR 路径经 rv64ui-p 验证。
+2. (已被取代)改为直接用 =IsaSpec= 跑 rv64ui-p;chiseltest 已不再使用。
+3. 第二步:其中 =ecall= / =mret= 的 trap 已在 11-19 完成;*仍未做*:非法指令 trap、修异常冲刷、未知/只读 CSR 异常、difftest 事件结构。
+
+* 2026-11-19:ecall/mret trap 与测试基础设施
+** 为什么 ecall/mret 提前到阶段一
+riscv-tests 的 =env/p/riscv_test.h= 决定了 rv64ui-p 也需要真正的 trap:
+- 启动:=reset_vector= 末尾 =csrw mepc, t0; mret= 跳进测试体。mret 只做 pc+4 的话直接走错。
+- 结束:=RVTEST_PASS/FAIL= 都是 =ecall=,硬件必须跳到 =mtvec= 的 =trap_vector=,读 =mcause==11= 后
+  =sw TESTNUM, tohost=。ecall 只做 pc+4 则永远写不到 tohost。
+** RTL 改动(已写入、已验证)
+| 文件                     | 改动                                                                                 |
+|--------------------------+--------------------------------------------------------------------------------------|
+| =be/csr.scala=           | =CsrCmd= 增 =ecall/mret/pc=;=CsrFileIO= 增 =mtvec/mepc= 输出;trap 与 mret 的副作用    |
+| =be/rob/rob.scala=       | 增 =csr_mtvec/csr_mepc= 输入;=csr_is_ecall/csr_is_mret= 译码;redirect_pc 三选一       |
+| =be/be-pipeline.scala=   | 连接 =csr.io.mtvec/mepc= 到 ROB                                                       |
+- ecall:=mepc<-pc=,=mcause<-11=,=mtval<-0=,=MPIE<-MIE=,=MIE<-0=,重定向到 =mtvec & ~3=(只支持 direct 模式)。
+- mret:=MIE<-MPIE=,=MPIE<-1=,重定向到 =mepc=。
+- 区分方式:ROB 取 =debug_rob_inst(head_0)=,=inst[14:12]==0= 为非 CSR 的 SYSTEM,=inst[31:20]= 为 0x000 是 ecall、0x302 是 mret。
+- ecall/mret 的 op=0、=inst[19:15]=0,所以 =wen=false=,不走普通 CSR 写路径。
+- CSR 串行提交,前一条 =csrw mtvec/mepc= 提交时已写入,后面的 ecall/mret 同拍读到新值,无冒险。
+- =mcause= 暂时固定 11;阶段二做通用异常时,把 =pc= 与 =cause= 拆成独立端口。
+** 测试基础设施(已写入、已验证)
+旧的 chiseltest 测试(=SystemTop=、=SystemUnitTest=、=benchmarkSpec=)已用 =git rm= 删除,三个 =.scala_disable= 保留。
+| 文件                                       | 作用                                                                         |
+|--------------------------------------------+------------------------------------------------------------------------------|
+| =scripts/build_isa_hex.sh=                 | riscv-tests ELF -> =.hex=(每行一个 64 位小端字)与 =.tohost=(符号表地址)      |
+| =src/test/scala/MyCPU/BE/testHarness.scala= | =SimSoc=(原 TestHarness,加后门加载口与 =tohost_addr=)+ =TestHarness= 软复位封装 |
+| =src/test/scala/MyCPU/isa/IsaSpec.scala=   | 基于 Chisel 7 ChiselSim 的 riscv-tests 运行器                                 |
+设计要点:
+- *一次编译跑全部测试*:不把 hex 路径写进 =loadMemoryFromFileInline=(那样每个测试都要重新综合和编译 Verilator)。
+  改为后门加载口 + 软复位,=IsaSpec= 只 =simulate= 一次,每个测试"软复位、加载程序、放开复位、跑到 halt 或超时"。
+- 软复位:=withReset(reset.asBool || io.soft_reset)= 实例化 =SimSoc=;=Mem= 不受复位影响,正好后门加载。
+- 加载时至少清零 4096 个字(32KB),并记住此前最大的写入范围,避免上一个测试的残留数据影响下一个。
+- tohost 地址从 ELF 符号表读出传入,不再写死 =0x80001000=。
+- 判定:tohost 写入值 1 为通过;否则 =TESTNUM = 值>>1=,可对照 =.dump= 里的 =li gp, N= 定位。
+- 结果文件:每个测试结束立即追加一行到 =sim-out/isa-result.txt=(开跑前清空),仿真中途崩溃也保留已跑完的部分;
+  最后一行是 ===== x/y passed ====。环境变量 =ISA_RESULT= 可改路径。
+** 用法
+#+begin_src
+./mill MyCPU.compile
+./mill MyCPU.test.compile
+scripts/build_isa_hex.sh                              # 生成 sim-out/isa-hex/
+./mill MyCPU.test.testOnly MyCPU.IsaSpec              # 全量
+ISA_TESTS=simple,sb ./mill MyCPU.test.testOnly MyCPU.IsaSpec   # 只跑指定测试(前缀可省略)
+cat sim-out/isa-result.txt
+#+end_src
+其它环境变量:=ISA_DIR=(hex 目录)、=ISA_PREFIX=(默认 =rv64ui-p-=)、=ISA_MAX_CYCLES=(默认 20000)。
+** 注意
+- 核里每周期的 =printf= 探针(BE-FE、ROB-CMT 等)在 Verilator 里刷屏,且缓冲顺序与 Scala =println= 不一致;
+  看结果请读 =isa-result.txt=,不要在终端输出里找 =[PASS]/[FAIL]=。
+- mill 输出里的 "SUCCESS" 只是任务进度行,不代表测试通过;结果以 =out/MyCPU/test/testOnly.dest/out.json= 或结果文件为准。
+
+* 阶段一测试结果(2026-11-19)
+*rv64ui-p:42/53 通过*(=ma_data= 按范围有意跳过)。这是回归基线,后续每次修改都应对比 =sim-out/isa-result.txt=。
+通过:全部 ALU 立即数/寄存器指令、分支与跳转(beq/bne/blt/bge/bltu/bgeu/jal/jalr)、auipc/lui、
+lb/lbu/lh/lhu/lw/lwu/ld、simple。
+** 11 个失败,分三类
+| 类别               | 测试                                       | 现象                           | 根因把握 |
+|--------------------+--------------------------------------------+--------------------------------+----------|
+| A. ALU 字右移      | srliw srlw(TESTNUM 3)、sraiw sraw(45)     | 结果值错                       | 高(已确认) |
+| B. LSU 访存顺序    | sb sh sd st_ld ld_st(TESTNUM 2)、sw(超时) | store 后 load 读不到;sw 卡死   | 中(读代码推断,未用日志验证) |
+| C. fence.i 未实现  | fence_i(TESTNUM 2)                         | 改写后的代码没生效             | 高       |
+这三类都不在 CSR / trap 路径上。
+** A. ALU 字右移(=alu.scala:66-67=)
+=SRL/SRA= 直接对 64 位 op1 移位,最后才取低 32 位符号扩展。字移位应先规整 op1:
+- SRLW/SRLIW:先对 =op1(31,0)= 零扩展。例:=0xffffffff80000000= 右移 1,期望 0x40000000,现得 0xc0000000。
+- SRAW/SRAIW:先对 =op1(31,0)= 符号扩展。例:=0xffffffff12345678= 右移 4,期望 0x01234567,现得 0xf1234567。
+- sllw 只看低位所以没事。改动几行。
+** B. LSU 访存顺序(推断)
+load 与 store 没有任何程序序保证,两个相关缺陷:
+1. load 越过尚未执行的老 store:Issue 队列用 =PriorityEncoder(lsu_reqs)= 按槽位号选(=issue.scala:96=),
+   不按年龄;LSU 放行 load 的条件(=lsu.scala:150=)只看 *已执行* 的 store(=sq= 空且 =sb_valid==0=)。
+   槽位号更低的年轻 load 先选中,会在老 store 执行前读到旧内存。sb 的 test_2 是 =sb ra,0(sp)= 紧跟 =lb a4,0(sp)=,符合。
+2. 疑似死锁:老 load 等 store 队列清空,更年轻的 store 已执行并占着 =sb_valid=;
+   该 store 必须等老 load 完成才能提交,互相等待。可能是 sw 超时的原因。
+- 这是既有设计缺陷,不止 rv64ui 里这 6 个测试会碰到。Dhrystone 之前跑得过只能说明时序恰好没触发。
+- 待验证:=ISA_TESTS=sb= 单跑,看 ROB-CMT / ROB-ALLOC 日志里 load 是否先于老 store 读内存。
+- 设计方向(未定):Issue 按年龄选择,或 load 等待所有更老 store 执行(需在 Issue/LSU 间跟踪未执行的 store)。
+** C. fence.i
+当前译码成 nop。fence_i 测试先用 store 改写后面的指令,再 fence.i,再跳到改写处。需要:
+- 等前面的 store 全部写入内存(store 现在要提交后经 c_sq 才写内存);
+- 冲刷前端已取的旧指令并重新取指。
+- 方向:仿照 CSR 做"提交点串行 + 冲刷重取",并等 =c_sq= 排空后再重定向。依赖 B 里对 store 的处理。
+
+* 阶段一之后的进度与下一步
+** 完成度
+- 特权级功能(CSR 文件、CSR 串行提交、ecall/mret trap):已验证。
+- 测试基础设施:已验证,有回归基线。
+- 阶段一收尾:目标 52/53(=ma_data= 跳过)。
+** 下一步(顺序待用户确认)
+1. 修 A(ALU 字右移):风险最小,收益 4 个测试。
+2. 用日志验证 B 的推断(=ISA_TESTS=sb=),再确定 LSU 顺序的设计。
+3. 实现 C(fence.i)。
+4. 阶段二(rv64mi):
+   - 非法指令、未知/只读 CSR、ebreak、取指与访存未对齐等真正异常 trap。
+   - *修异常冲刷*:=flush_pipeline= 现在不推进 head、不回滚 RAT 与空闲表,=redirect_pc= 固定 0,是阶段二最大的单项工作。
+   - =mcause/mepc/mtval= 通用写入端口(目前 ecall 固定写 11)。
+5. difftest 对接 Spike:依赖阶段二的 trap 语义;ecall/mret 目前在 =debug_commit= 里是 =rf_wen=false= 的普通提交,与 Spike 的 trap 语义不同。
+6. 清理:每周期 printf 探针加开关或删除;=debug_rob_inst= 改名;更新 README 的过期描述(CLAUDE.md 已于 11-19 同步)。
+7. difftest:用当前 RTL 重编 Verilator 并重跑,确认 CSR 改动没有破坏已有的 rc=0;
+   再给 Spike 适配器配 M 态 + Zicsr 的 ISA,并定义 trap 在 =debug_commit= 里的表示。
+
+* 2026-11-20:A 类(ALU 字右移)已修复
+- 改动:=alu.scala= 新增 =srl_op1=(字移位时零扩展 =op1(31,0)=)与 =sra_op1=(字移位时符号扩展 =op1(31,0)=),=ALU_SRL / ALU_SRA= 改用它们。
+- 验证:srliw、srlw、sraiw、sraw 单跑通过(用户确认)。
+- 预期基线:46/53。全量回归结果待补;剩余失败为 B(sb sh sd sw st_ld ld_st)与 C(fence_i)。
+- 下一步:用 =ISA_TESTS=sb= 的日志验证 B 的推断,再定临时方案;随后做 C。
+
+* 2026-11-20:B 类根因验证(=ISA_TESTS=sb=)
+- 在 =lsu.scala= 加了 =[LSU-*]= 探针(ST-EXEC / LD-TRY / LD-FIRE / MEM-REQ / LD-RESP / ST-CMT),调试结束后需删除或加开关。
+- sb test_2 的日志(addr=0x80002000):
+  | cyc | 事件                                                                 |
+  |-----+----------------------------------------------------------------------|
+  | 328 | 年轻 =lb=(rob=5, pc=0x1ac)发射并读内存,此时 =sq_ne=0, sb_valid=0=,放行条件成立 |
+  | 330 | 老 =sb=(rob=4, pc=0x1a8)才执行,写入推测 store 数组                  |
+  | 335 | store 经 =c_sq= 写内存                                                |
+- 结论:B 的推断 1(load 越过尚未执行的老 store)*已确认*。放行条件只看已执行的 store,Issue 按槽位而非年龄选择。
+- 推断 2(sw 超时死锁)仍未验证。
+
+* 2026-11-20:C 类(fence.i)已修复
+** 改动概览
+fence.i 通过 decode 标记为 FC_CSR,复用 CSR 指令的串行提交机制。关键是在 ROB 提交点检测到 fence.i 时,等 LSU 的 committed store queue 排空,然后重定向到 pc+4 并冲刷前端。
+** 修改列表
+| 文件                     | 改动                                                                             |
+|--------------------------|----------------------------------------------------------------------------------|
+| =be/decode.scala=        | FENCEI 标记 =FC_CSR=,译码为 nop 操作数(零源、零目的)但走 CSR 路径                |
+| =be/excuUnit/lsu.scala=  | 输出 =c_sq_empty=(committed store queue 是否为空)给 ROB                          |
+| =be/rob/rob.scala=       | 输入 =c_sq_empty=;在 CSR 提交点检测 fence.i:funct7=0000001,funct3=001,rs1/rd=0   |
+|                          | =csr_fire= 逻辑:fence.i 需 =c_sq_empty=,其余 CSR 不需等待                        |
+| =be/be-pipeline.scala=   | 连接 =lsu.io.c_sq_empty -> rob.io.c_sq_empty=                                    |
+** 工作原理
+1. fence.i 在 decode 时标记为 =FC_CSR=,进 ALU 但不产生有效结果(=p_rd=0=)。
+2. 分发/重命名/发射/执行正常流动。
+3. 当 fence.i 到达 ROB 头部且已完成时:
+   - 检测指令格式确认是 fence.i。
+   - 检查 =c_sq_empty=:已提交的 store 都写完内存。
+   - 当 =c_sq_empty=true= 时,激活 =csr_fire=。
+   - 重定向 pc=head_pc+4,冲刷前端(同 CSR 路径)。
+   - 回滚所有年轻指令(同 CSR 路径)。
+4. 后续取指从新 PC 开始,看到改写后的指令。
+** 测试验证
+- rv64ui-p-fence_i test_2: *PASS* (743 cycles)
+  - 测试修改指令内存后跳到改写处执行,验证 fence.i 的 store 排空与取指冲刷机制。
+  - 循环 100 次确保 store 有时间写内存,jalr 跳进 begin_signature 区(改写的"代码"),成功执行。
+- 全量基线回归: *47/53*
+  - A 类 4 个通过(字右移修复)。
+  - C 类 1 个通过(fence.i)。
+  - 6 个 B 类失败(访存顺序,留阶段 4)。
+  - simple 等其余 42 个通过,与阶段一基线一致。
+** 阶段 0 完成
+基线冻结: 47/53 (已知 6 个 B 类失败,按计划留阶段 4 LSU 重做时修复)。
+
+* 2026-11-21:阶段 1 异常框架实现完成
+
+** 实现内容
+通用异常(非法指令等)处理框架已完成。异常在 ROB 提交时触发 s_walk 回滚后续指令,异常信息写入 CSR,重定向到 mtvec。
+
+** 改动概览
+| 文件                     | 改动                                                                          |
+|--------------------------|-------------------------------------------------------------------------------|
+| =Common/bundles.scala=   | 新增 =ExcInfo= bundle(valid/cause/pc/tval)                                    |
+| =be/csr.scala=           | CsrFileIO 增 exc_info 输入;异常时写 mepc/mcause/mtval                         |
+| =be/decode.scala=        | 非法指令 exc_cause=2                                                           |
+| =be/rob/rob.scala=       | 新增 exc_redirect_valid/exc_redirect_pc/exc_info 输出;删除 flush_pipeline     |
+|                          | 新增 rob_exc_cause[]、异常提交逻辑、exc_info 输出                             |
+| =be/be-pipeline.scala=   | 异常信息连线;flush 改为 any_flush;重定向优先级 CSR>分支>异常                 |
+
+** 核心设计
+1. 异常检测:=exc_at_head = can_commit_0 && u0_exc && !is_walking=
+2. 异常触发:进 s_walk,保留异常指令(target_ptr=head),输出 exc_redirect(单拍)
+3. 异常信息:输出 exc_info 给 CSR 文件,同时重定向到 mtvec
+4. commit_count:异常时=1,只提交异常指令,后续指令被回滚
+
+** 时序分析
+异常从检测到提交的过程(N=回滚周期数):
+| T   | 异常指令到 head, exc_at_head=true                                  |
+| T   | 触发 s_walk, exc_redirect:=true, 输出异常信息到 CSR                 |
+| T+1 | 回滚开始, exc_redirect:=false(单拍清除)                              |
+| T+N | 回滚完成, walk_ptr==target_ptr, 返回 s_normal                       |
+| T+N | commit_count:=1, 异常指令提交, head 前进                             |
+| T+N+2| 后续指令从 mtvec 开始取指                                            |
+
+** 验证结果
+- 编译通过 ✓
+- rv64ui-p 回归:**47/53 通过**(无退化)
+  - 失败仍为 B 类(sb/sh/sd/st_ld/ld_st + sw timeout)
+  - A/C 类及其余测试正常
+
+** 与 CSR/ecall/fence.i 的关系
+- 所有通过 s_walk 回滚的操作(分支误预测、CSR、异常)共享回滚机制
+- CSR 的优先级高于异常,通过 when 块的 last-connect 语义实现
+- fence.i 是特殊的 CSR,异常框架对其无影响
+
+** 下一步(阶段 1 收尾)
+1. ebreak 异常:decode 识别, cause=3
+2. 取指未对齐:前端检测, cause=0
+3. 访存未对齐:LSU 检测, cause=4(store)/6(load)/5(AMO,暂不实现)
+4. rv64mi 测试验证
+5. difftest 事件编码
+

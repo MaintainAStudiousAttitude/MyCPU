@@ -1,0 +1,150 @@
+#+TITLE: M 态特权级构建范围说明
+#+DATE: 2026-11-17
+#+LAST-UPDATE: 2026-11-20
+#+STARTUP: overview
+
+* 状态更新(2026-11-20)
+本文是 11-17 定的范围,*范围本身没有变化*,下面各章里"现状""待核实""待决问题"是当时的状态,已按下表更新。
+进度与实测结果见 =m-mode-progress-notes.org=。
+| 事项                                   | 现状                                                                          |
+|----------------------------------------+-------------------------------------------------------------------------------|
+| 解码 SYSTEM/FENCE、CSR 文件            | 已完成并验证                                                                  |
+| CSR 指令串行提交                       | 已完成(提交后冲刷重取,复用 =s_walk=)                                         |
+| ecall / mret trap                      | 已完成(写 mepc/mcause,跳 mtvec/mepc)                                          |
+| rv64ui-p-*(53 个)                      | *47/53 通过*;失败:LSU 访存顺序 6 个,按计划留阶段 4 修复                      |
+| fence.i                                | *已完成*(复用 CSR 串行提交机制,等 committed store queue 排空后冲刷前端)       |
+| 非法指令、未知/只读 CSR、ebreak 等异常 | 未做(阶段 1),且依赖异常冲刷的修复                                            |
+| difftest 同步改动                      | 未做                                                                          |
+- 待决问题的结论:
+  1. trap 指令在 =debug_commit= 里怎么表示:*未决*。目前 ecall/mret 是 =rf_wen=false= 的普通提交,与 Spike 的 trap 语义不同。
+  2. CSR 串行时 ROB 头部等待条件、与 =s_walk= 的交互:*已解决*。CSR 在头部且已完成即触发,回滚目标为 head,CSR 项保留。
+  3. mret/trap 重定向并入 =redirect_valid=:*CSR/ecall/mret 已并入*(=csr_fire= 优先于分支重定向);通用异常路径仍是 =redirect_pc=0=。
+  4. 结束判定"store 到 tohost":*在 IsaSpec 下成立*(trap_vector 里写 tohost);difftest 的 =main.cpp= 仍用同一判定,未用 trap 流程验证。
+- 待核实项的结论:
+  - =fence_i=:*已修复*。走 CSR 串行提交路径,等 committed store queue 排空后重定向并冲刷前端。rv64ui-p-fence_i 通过。
+  - 53 个测试是否用到 M/A:通过的 47 个没有遇到该问题;失败的 6 个的根因是 LSU 访存顺序(已确认),不是不支持的指令。
+- 实施顺序(下文"建议的实施顺序")的进度:
+  - 第 1、2 步已完成(解码、CSR 文件、串行提交)。
+  - 第 3 步(difftest)未开始。
+  - 第 4 步(测试验证):*阶段 0 已完成*,47/53 通过,基线冻结。
+- *阶段 0 完成*(2026-11-20):
+  - A 类(字右移):srliw、srlw、sraiw、sraw 通过。
+  - C 类(fence.i):rv64ui-p-fence_i 通过。
+  - B 类(访存顺序):sb、sh、sd、sw、st_ld、ld_st 失败,根因已确认(load 越过未执行的老 store),按 =soc-roadmap.org= 阶段 4 LSU 重做时修复。
+
+* 目标与动机
+接入 riscv-tests / riscv-arch-test 这类成熟测试集。它们都依赖 M 态特权级(CSR、trap、=mret=),
+没有这个基础跑不起来。当前的"向 =tohost= 写 1"只是自定义约定。
+本文只定范围,审核通过前不改 RTL。
+
+* 已确认的决定
+| 项目                | 决定                                                                 |
+|---------------------+----------------------------------------------------------------------|
+| 特权级              | 只做 M 态,不做 U/S                                                   |
+| CSR 执行方式        | 在提交点串行执行(只在 ROB 头部、流水线排空后执行),不做推测          |
+| =mhartid=           | 固定返回 0,多核扩展暂不推进                                         |
+| 地址未对齐异常      | 暂不构建(第一阶段不做)                                             |
+| 占位 CSR            | 读写保持、无副作用,只为让测试的启动序列不陷入 trap                  |
+| 第一阶段目标测试    | =rv64ui-p-*= 中除 =ma_data= 外的 53 个;=rv64mi= 放到第二阶段         |
+| =fence_i=           | 先放进 53 个里,失败再单独处理                                       |
+
+CSR 串行执行是为了避免 CSR 的重命名和误预测回滚,实现最简单;代价是每条 CSR 指令会拖慢流水线,
+对验证优先的阶段可以接受。
+
+* 测试集实际情况(2026-11-17 对照文件核实)
+** 位置
+- 源码:=/home/nalchr/IC/riscv-tests=
+- 安装结果:=/home/nalchr/riscv/target/share/riscv-tests/isa=(ELF 和 =.dump= 反汇编)
+- riscv-arch-test 还没有导入,下面只涉及 riscv-tests。
+** 与现有框架兼容的部分
+- 链接地址 =0x80000000=,=tohost= 在 =0x80001000=(=env/p/link.ld=),与内存模型和 =TOHOST= 常量一致。
+- 结束方式:测试体执行 =ecall=,进入 =trap_vector=,向 =tohost= 写 =TESTNUM=(=gp=)。
+  通过时为 1,失败为 =(testnum << 1) | 1=。所以"写 1 为通过"的约定不用改。
+** 启动序列要求(=env/p/riscv_test.h= 的 =reset_vector=)
+以 =rv64ui-p-add= 的反汇编统计,启动阶段会访问:
+
+| 访问                            | 次数 | 备注                         |
+|---------------------------------+------+------------------------------|
+| =csrw mtvec=                    | 5    | 反复设置 trap 入口           |
+| =csrr mhartid=                  | 2    | 必须读到 0                   |
+| =csrr mcause=                   | 2    | trap 处理里读                |
+| =csrw mepc= + =mret=            | 各 1 | 从 reset 跳到测试体          |
+| =csrwi mstatus, 0=              | 1    |                              |
+| =csrwi mie, 0=                  | 1    |                              |
+| =csrwi medeleg / mideleg=       | 各 1~2 |                            |
+| =csrw pmpaddr0 / pmpcfg0=       | 各 1 |                              |
+| =csrwi satp, 0=                 | 1    |                              |
+| =csrw stvec=                    | 1    |                              |
+| =csrwi mnstatus, 8=             | 1    | RNMI 相关                    |
+| =fence=                         | 3    |                              |
+| =ecall=                         | 3    |                              |
+
+关键点:即使不做 S 态、PMP、虚存,这些 CSR 也必须"可写且不报非法指令",否则测试在启动阶段就陷入
+=trap_vector=。
+** 测试清单
+- =rv64ui=(=isa/rv64ui/Makefrag=)共 54 个,含 =ma_data=、=fence_i=。第一阶段目标是除 =ma_data= 外的 53 个。
+- =rv64mi= 共 17 个(=breakpoint=、=csr=、=mcsr=、=illegal=、=ma_fetch=、=ma_addr=、=scall=、=sbreak=、
+  =*-misaligned=、=zicntr=、=instret_overflow=、=pmpaddr=),放到第二阶段。
+** =ma_data= 为什么先排除
+=rv64ui-p-ma_data= 测的是"未对齐 load/store 读写出正确值"(如 =lh= 偏移 1、=lw= 偏移 1 到 3),
+不是异常。需要硬件支持未对齐访问。当前 LSU 只做字内访问,所以先跳过。
+
+* 第一阶段范围
+** CSR
+有语义:=mtvec=、=mepc=、=mcause=、=mtval=、=mstatus=(最少字段)、=mscratch=、=mhartid=(固定 0)、=misa=。
+
+占位(读写保持,无副作用):=mie=、=medeleg=、=mideleg=、=satp=、=stvec=、=pmpaddr0=、=pmpcfg0=、=mnstatus=。
+** 指令
+- =csrrw=、=csrrs=、=csrrc= 及立即数形式 =csrrwi=、=csrrsi=、=csrrci=
+- =ecall=、=mret=
+- =fence= 按 nop 处理
+- =ebreak= 第一阶段先不做(=rv64ui= 不用它)
+** 同步异常
+- 非法指令、=ecall=(M 态)
+- 取指/访存地址未对齐:不做
+** 异常处理流程
+1. 异常指令到达 ROB 头部并提交时,写 =mepc=(=rob_pc=)、=mcause=、=mtval=。
+2. 冲刷流水线,重定向到 =mtvec=。
+3. =mret= 重定向到 =mepc=。
+** 明确不做
+中断、虚存、PMP 的实际语义、U/S 态、计数器类 CSR(=mcycle= 等)、地址未对齐异常、多核。
+
+* 对 difftest 的影响
+- 提交事件需要增加:该指令是否触发 trap、=mcause=、CSR 写回值。
+- Spike 一侧要用 M 态并带 Zicsr 的 ISA 字符串;当前适配器用的是 ="RV64I"=。
+- Spike 在 =ecall= 处会按自己的 trap 流程跳转,DUT 的 =debug_commit= 如何表示"这条指令触发了 trap"
+  需要在设计时先定(见待决问题)。
+- 测试 ELF 用 =-march=rv64g= 编译,运行时 Spike 的 ISA 字符串也要能解析这些文件。
+- 计数类 CSR 的比对规则(读到的值与 DUT 周期数不同)在第一阶段因为不做该类 CSR 而回避。
+
+* 仍待核实
+- =rv64ui= 的 53 个测试是否碰到 M/A 扩展指令,没有逐个核对。
+- =fence_i= 的行为:没有 icache,但前端预取队列可能持有旧指令,是否需要在 =fence.i= 时冲刷。没有细看。
+- riscv-arch-test 对 CSR 和特权级的最低要求,等它导入后再查。
+- Spike 在 =rv64i= ISA 字符串下是否需要显式加 =zicsr=,以及 M 态的启动入口是否和我们直接设 PC 的做法一致。
+
+* 待决问题
+- trap 指令在 =debug_commit= 里怎么表示:是正常提交一次并带 trap 标志,还是不提交只报告 trap。
+  这决定 difftest 比对的粒度。
+- CSR 串行执行时,ROB 头部等待流水线排空的具体条件,以及与分支回滚(=s_walk=)的交互。
+- =mret= 和 trap 的重定向与现有的 =redirect_valid= 通路如何合并(目前 =redirect_pc= 在异常时被写成 0)。
+- 现有 difftest 的 =main.cpp= 把 store 到 =tohost= 当结束条件;测试的结束动作是 =ecall= 之后的
+  trap 流程再写 =tohost=,需要确认这个结束判定在新流程下仍然成立。
+
+* 【历史】现状(读代码得到,11-17 时的状态)
+注:解码已加入 SYSTEM/FENCE,CSR 与 trap 通路已建立,仅"异常来源只有非法指令"和"通用异常 redirect_pc=0"仍然成立。
+- 异常来源只有一个:=decode.scala:284= 的 =uop.exception := !ctrl.LEGAL=,即非法指令。
+  =exc_cause= 字段存在,但解码只给 0。
+- 异常经 ALU 的 CDB 写回(=alu.scala:155=),ROB 的 =rob_exc= 记录。
+- 提交到带异常的项时 ROB 拉 =flush_pipeline=,=be-pipeline.scala:122= 把 =redirect_pc= 写成 0。
+  没有 =mtvec=、=mepc= 路径。
+- 解码表里没有 =SYSTEM=(=1110011=)和 =FENCE=(=0001111=)。=Const.scala= 有 =FC_CSR = 4= 但没被使用。
+  所以 =ecall=、=csrrw=、=mret= 现在都被当成非法指令。
+- 提交时 =rob_pc(head)= 就是出错指令的 PC,可直接用作 =mepc=。
+
+* 建议的实施顺序
+1. 先加解码(=SYSTEM= 类指令、=FENCE=)和 CSR 文件,CSR 访问只在提交点执行。
+2. 再加 trap 与 =mret= 的重定向。
+3. 同步改 difftest:事件结构、Spike 的 ISA 字符串、比对规则。
+4. 每一步先用最小的汇编程序回归,再逐个跑 =rv64ui-p-*=。
+5. 53 个全部通过后,再评估 =ma_data= 和 =rv64mi= 的第二阶段。

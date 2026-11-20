@@ -1,0 +1,240 @@
+#+TITLE: 阶段 1 设计:精确异常与通用 trap 路径
+#+DATE: 2026-11-21
+#+STARTUP: overview
+
+* 目标
+修复 =flush_pipeline= 使其正确处理通用异常,为 rv64mi 测试做准备。
+
+* 当前缺陷分析
+** flush_pipeline 的三个问题(rob.scala:196-212, be-pipeline.scala:166)
+1. *不前进 head*:异常指令提交时 =commit_count=0=,head 不动,异常指令仍占 ROB 头部。
+2. *不回滚 RAT*:=rbk_*= 信号只在 =s_walk= 状态下有效,但异常冲刷不进 =s_walk=。
+3. *redirect_pc 固定 0*:be-pipeline 中 =Mux(alu.io.br_redirect, ..., 0.U)=,异常时跳 0 地址。
+
+** 与现有机制的关系
+- *CSR/ecall/mret*:已通过 =csr_fire= 正确处理(走 s_walk 回滚,redirect 到 mtvec/mepc/pc+4)。
+- *分支误预测*:进 =s_walk=,从 tail 回滚到分支点,恢复 RAT。
+- *通用异常*(非法指令、未知 CSR 等):目前走 =flush_pipeline=,存在上述三个缺陷。
+
+* 设计方案
+** 核心思路
+通用异常应类似 CSR/ecall,在异常指令提交时:
+1. 写 CSR(mepc/mcause/mtval)。
+2. 进入 =s_walk= 回滚异常指令之后的所有指令。
+3. 提交异常指令本身(head 前进 1)。
+4. 重定向到 mtvec。
+
+** 具体改动
+*** 1. ROB 异常提交逻辑(rob.scala)
+**** 当前代码(第 196-212 行)
+#+begin_src scala
+val commit_count = WireInit(0.U(2.W))
+val is_flush = WireInit(false.B)
+
+when(is_walking) {
+    commit_count := 0.U
+}.elsewhen(can_commit_0 && u0_exc) {
+    commit_count := 0.U
+    is_flush := true.B
+}.elsewhen(can_commit_1 && u1_exc) {
+    commit_count := 0.U
+    is_flush := true.B
+}.elsewhen(can_commit_1) {
+    commit_count := 2.U
+}.elsewhen(can_commit_0) {
+    commit_count := 1.U
+}
+
+io.flush_pipeline := is_flush
+#+end_src
+
+**** 设计改动
+- 异常时触发 =s_walk= 回滚后续指令。
+- 异常指令在回滚完成后提交(=commit_count=1=)。
+- 输出 =exc_redirect_valid= 与 =exc_redirect_pc=(指向 mtvec)。
+
+#+begin_src scala
+// 异常检测
+val exc_at_head = can_commit_0 && u0_exc
+val exc_cause = rob_exc_cause(head_0)  // 新增:存储 exc_cause
+val exc_pc = rob_pc(head_0)
+
+// 异常触发回滚(优先级低于 br_res 和 csr_fire)
+when(exc_at_head && state === s_normal) {
+    state := s_walk
+    target_ptr := head        // 回滚到 head(异常指令保留)
+    walk_ptr := tail - 1.U
+}
+
+// 异常重定向输出(新增)
+val exc_redirect = RegInit(false.B)
+val exc_redirect_pc_reg = Reg(UInt(p.xLen.W))
+
+when(exc_at_head && state === s_normal) {
+    exc_redirect := true.B
+    exc_redirect_pc_reg := io.csr_mtvec
+}
+when(exc_redirect && state === s_normal) {
+    exc_redirect := false.B  // 只保持一拍
+}
+
+io.exc_redirect_valid := exc_redirect
+io.exc_redirect_pc := exc_redirect_pc_reg
+
+// 提交计数:回滚完成后提交异常指令
+when(is_walking) {
+    commit_count := 0.U
+}.elsewhen(exc_redirect) {
+    commit_count := 1.U  // 异常指令提交
+}.elsewhen(can_commit_1) {
+    commit_count := 2.U
+}.elsewhen(can_commit_0) {
+    commit_count := 1.U
+}
+
+// 删除 is_flush 与 io.flush_pipeline
+#+end_src
+
+*** 2. 异常信息端口(rob.scala, csr.scala)
+**** ROB 新增输出
+#+begin_src scala
+// RobIO 中添加
+val exc_redirect_valid = Output(Bool())
+val exc_redirect_pc    = Output(UInt(p.xLen.W))
+val exc_info           = Output(new ExcInfo)  // cause, tval, pc
+#+end_src
+
+**** ExcInfo bundle(Common/bundles.scala)
+#+begin_src scala
+class ExcInfo(implicit p: CoreParams) extends Bundle {
+    val valid = Bool()
+    val cause = UInt(p.xLen.W)
+    val pc    = UInt(p.xLen.W)
+    val tval  = UInt(p.xLen.W)
+}
+#+end_src
+
+**** CSR 文件接收异常信息
+#+begin_src scala
+// CsrFileIO 中添加
+val exc_info = Input(new ExcInfo)
+
+// csr.scala 中:当 exc_info.valid 时写 mepc/mcause/mtval
+when(io.exc_info.valid) {
+    mepc := io.exc_info.pc
+    mcause := io.exc_info.cause
+    mtval := io.exc_info.tval
+}
+#+end_src
+
+*** 3. Backend 顶层连线(be-pipeline.scala)
+#+begin_src scala
+// CSR 接收异常信息
+csr.io.exc_info.valid := rob.io.exc_info.valid
+csr.io.exc_info.cause := rob.io.exc_info.cause
+csr.io.exc_info.pc    := rob.io.exc_info.pc
+csr.io.exc_info.tval  := rob.io.exc_info.tval
+
+// 重定向优先级:异常 < CSR < 分支
+io.redirect_valid := rob.io.exc_redirect_valid || rob.io.csr_fire || alu.io.br_redirect
+io.redirect_pc := Mux(rob.io.csr_fire, rob.io.csr_redirect_pc,
+                      Mux(alu.io.br_redirect, alu.io.br_redirect_pc,
+                          rob.io.exc_redirect_pc))
+#+end_src
+
+*** 4. 存储 exc_cause(rob.scala, decode.scala)
+当前 decode 只设置 =uop.exception= 为 true/false,=exc_cause= 总是 0。
+
+**** decode.scala
+#+begin_src scala
+// 非法指令
+uop.exception := !ctrl.LEGAL
+uop.exc_cause := Mux(!ctrl.LEGAL, 2.U, 0.U)  // 2 = Illegal Instruction
+#+end_src
+
+**** rob.scala
+#+begin_src scala
+// 新增寄存器数组
+val rob_exc_cause = RegInit(VecInit(Seq.fill(p.numRobEntries)(0.U(p.xLen.W))))
+
+// alloc 时记录
+rob_exc_cause(i) := Mux(is_alloc, alloc_uop.exc_cause, rob_exc_cause(i))
+
+// 异常输出
+io.exc_info.valid := exc_at_head && state === s_normal
+io.exc_info.cause := rob_exc_cause(head_0)
+io.exc_info.pc    := rob_pc(head_0)
+io.exc_info.tval  := 0.U  // 阶段 1 暂不实现 tval
+#+end_src
+
+* 优先级与交互
+** 回滚触发优先级(rob.scala 中 when 块的顺序)
+1. *分支误预测*(=br_res.valid=):最高,来自执行阶段。
+2. *CSR 指令*(=csr_fire=):中,在提交点触发。
+3. *通用异常*(=exc_at_head=):最低,同样在提交点触发。
+
+通过 last-connect 语义,后面的 when 覆盖前面的,所以代码顺序应为:
+#+begin_src scala
+// 1. 通用异常(最低优先级)
+when(exc_at_head && state === s_normal) {
+    state := s_walk
+    target_ptr := head
+    walk_ptr := tail - 1.U
+}
+
+// 2. CSR(中优先级,会覆盖异常)
+when(csr_fire) {
+    state := s_walk
+    target_ptr := head
+    walk_ptr := tail - 1.U
+}
+
+// 3. 分支(最高优先级,会覆盖 CSR 和异常)
+when(io.br_res.valid && io.br_res.bits.mispredicted) {
+    when(state === s_normal || is_older) {
+        state := s_walk
+        target_ptr := incoming_ptr
+        walk_ptr := tail - 1.U
+    }
+}
+#+end_src
+
+** 重定向输出优先级(be-pipeline.scala)
+同样使用 Mux 嵌套,优先级:CSR > 分支 > 异常
+#+begin_src scala
+io.redirect_valid := rob.io.csr_fire || alu.io.br_redirect || rob.io.exc_redirect_valid
+io.redirect_pc := Mux(rob.io.csr_fire, rob.io.csr_redirect_pc,
+                      Mux(alu.io.br_redirect, alu.io.br_redirect_pc,
+                          rob.io.exc_redirect_pc))
+#+end_src
+
+* 时序分析
+** 异常提交的时序
+| 周期 | 事件                                                            |
+|------+-----------------------------------------------------------------|
+| T    | 异常指令到达 ROB head,=exc_at_head==true=,触发 =s_walk=           |
+|      | =exc_redirect=true=,CSR 写 mepc/mcause,重定向信号输出           |
+| T+1  | 回滚开始,=walk_ptr= 从 tail-1 向 head 移动                       |
+|      | =exc_redirect==false=(只保持一拍)                                |
+| T+N  | 回滚到 =target_ptr==head=,=state= 回到 =s_normal=                 |
+|      | =commit_count=1=,异常指令提交,head 前进                          |
+| T+N+1| 新指令从 mtvec 开始取指                                          |
+
+** 与 CSR/ecall 的对比
+- *CSR/ecall*:=csr_fire= 直接触发提交+回滚+重定向,一气呵成。
+- *通用异常*:=exc_at_head= 先触发回滚,回滚完成后再提交。
+
+两者统一:都进 =s_walk=,都回滚后续指令,都重定向。差异在触发条件和 CSR 写入方式。
+
+* 测试策略
+1. *非法指令*:添加测试用例,确认触发 trap 并跳到 mtvec。
+2. *rv64ui 回归*:确保现有 47/53 不退化。
+3. *rv64mi*:逐步启用,验证各类异常。
+
+* 待决问题
+1. =exc_redirect= 是否需要用寄存器保持一拍,还是组合逻辑直接输出?
+   - 倾向:用寄存器,与 =csr_fire= 的单拍脉冲保持一致。
+2. =flush_pipeline= 端口是否保留?
+   - 倾向:删除,Issue/LSU 的 flush 改为监听 =exc_redirect_valid || csr_fire=。
+3. 异常指令自己的 =stale_p_rd= 是否需要回收?
+   - 倾向:需要,异常指令正常提交,=commit_free= 照常输出。

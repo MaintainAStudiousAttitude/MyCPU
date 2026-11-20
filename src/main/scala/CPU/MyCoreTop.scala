@@ -18,6 +18,10 @@ class MyCoreIO(implicit p: CoreParams) extends Bundle {
   val dmem = new SimpleMemIO
 
   val commit_count = Output(UInt(4.W))
+
+  // 提交调试口 (difftest)
+  val debug_commit = Output(Vec(p.decodeWidth, new CommitDebug))
+  val debug_store  = Output(Vec(p.decodeWidth, new StoreDebug))
 }
 
 class MyCoreTop(implicit p: CoreParams) extends Module {
@@ -56,6 +60,8 @@ class MyCoreTop(implicit p: CoreParams) extends Module {
   // 在顶层暴露一些关键信号，方便验证时观察 CPU 整体状态
   // 例如：当前正在提交的 PC，或者是否发生了 Flush
   io.commit_count := backend.io.commit_num
+  io.debug_commit := backend.io.debug_commit
+  io.debug_store  := backend.io.debug_store
 
   for (w <- 0 until p.decodeWidth) {
     val cmt  = backend.io.debug_commit(w)

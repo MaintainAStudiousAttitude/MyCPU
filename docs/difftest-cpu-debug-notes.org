@@ -1,0 +1,164 @@
+#+TITLE: Difftest 搭建与 CPU 调试笔记
+#+DATE: 2026-11-11
+#+STARTUP: overview
+
+* 状态更新(2026-11-19 核对代码与产物)
+本文写于 11-11。11-19 对照 =diff-test/main.cpp=、=Makefile=、=build/= 产物后,下面几处与当时不同:
+- *寄存器写值和 store 已经和 Spike 比对*(=main.cpp= 11-17 修改):返回码增加 6=寄存器写不匹配、7=断言触发、8=store 不匹配。
+  最近一次运行(=build/dut_new.err=,11-17 16:04):=cycle=165 commits=118 rc=0=。
+  这比下文"当前覆盖范围"里写的"只比较 PC 和指令字"更强,但仍只覆盖这一个 118 条提交的程序。
+- 断言现在会生效:=Makefile= 显式 include =verification/= 下的 bind 文件(Chisel 7 把 assert/printf 放在 verification 层,
+  不 bind 就不会实例化),=main.cpp= 检查 =Verilated::gotError()= 并以 rc=7 退出。
+  "assert(!enq_drop) 没有让仿真停止"很可能就是因为没有 bind;已被 Makefile 的做法覆盖,但没有专门再验证。
+- 提交端口的 =wdata= 取自 ROB 的 =rob_result=(CSR 提交时取 CSR 旧值),不再依赖读 PRF,
+  所以"=debug_commit_data= 可能在读取前被覆盖"对 difftest 不构成问题(=debug_commit_data= 端口仍在,只给 printf 用)。
+- Spike 的 ISA 仍是 ="RV64I"=;最近一次运行早于 CSR/ecall/mret 的 RTL 改动(11-18、11-19)。
+  *此后没有用新 RTL 重编 Verilator 和重跑 difftest*(=build/obj/VMyCoreTop= 是 11-17 的)。
+- 同拍双提交按槽序 0、1 比对。ROB 按序提交,槽 0 一定比槽 1 老,所以槽序就是程序序;
+  =spike-difftest-integration.md= 里"问题 1"据此不成立。
+
+* 概述
+用 Verilator + Spike 搭建 difftest 后,在第一个测试程序(循环加法,终点向 =tohost= 写 1)上
+依次遇到 4 个 bug。修复后 difftest 通过:=cycle=165 commits=118 rc=0=,=FQ-DROP= 为 0。
+该程序只有 118 条提交,覆盖面有限,还需要更长的测试程序验证。
+
+| 序号 | 现象                         | 根因                                         | 位置                       |
+|------+------------------------------+----------------------------------------------+----------------------------|
+| 1    | 只提交 4 条后死锁            | 提交条件要求 =rob_inst_valid=,bubble 无法提交 | =rob.scala= 提交条件       |
+| 2    | order 61 提交 0x30 而非 0x40 | 后端反压时前端队列满,飞行中的取指包被丢      | =Frontend.scala= =if1_ready= |
+| 3    | order 108 提交 0x30 而非 0x48 | BTB 误命中包内起点之前的 slot 0 表项         | =Frontend.scala= =btb_hit= |
+| 4    | (误判)提交了旧 ROB 项        | 日志打印的是写入前的旧值                     | =rob.scala= 探针           |
+
+* Difftest / Spike 搭建
+本节根据仓库里的 =Makefile= 和 =diff-test/= 下的源码整理,不是对更早对话的回放,
+所以搭建时走过的弯路没有记录。
+
+** 结构
+| 文件                          | 作用                                                         |
+|-------------------------------+--------------------------------------------------------------|
+| =diff-test/main.cpp=          | Verilator 外壳:驱动时钟、模拟 imem/dmem、读提交端口、逐条比对 Spike |
+| =diff-test/spike_adapter.cpp= | 封装 Spike 的 =sim_t=,提供 =step()=、上一条 PC 和指令        |
+| =diff-test/commit_event.h=    | 提交事件结构,字段参照 RVFI,比较器只依赖它                   |
+| =diff-test/mem_model.h=       | 共享内存模型,按 64 位字存储,基址 =0x80000000=                |
+| =Makefile=                    | =sv=、=sim=、=run=、=spike-smoke= 目标                       |
+
+** 流程
+1. =make sv=:Mill 生成 SystemVerilog 到 =build/=。
+2. =make sim=:Verilator 编译,链接 =libriscv=、=libsoftfloat=、=libdisasm=、=libfesvr=。
+   Spike 头文件和库默认在 =~/riscv/spike/{include,lib}=,用 =-Wl,-rpath= 写入库路径。
+3. 运行时提交事件逐条触发 =spike.step()=,比较 PC 和指令字。
+4. 终止条件:向 =tohost= (=0x80001000=) 写 1 为通过。
+   返回码:0 通过,1 超时,3 =tohost!=1=,4 Spike 先结束,5 PC/指令不匹配,6 寄存器写不匹配,7 断言触发,8 store 不匹配。
+
+** Spike 适配器的做法
+- 用 =load_elf= 加载 ELF,再把 PC 设为入口。原因是 =sim_t::load_program= 是 protected。
+- 配置:ISA 默认 =RV64I=,内存 128 MiB,基址 =0x80000000=。
+- 单步用 =processor_t::step(1)=。步进前先读 PC 和指令,这样能拿到"刚执行的那条"。
+- =step()= 返回 =!sim->done()=,用来判断 Spike 是否已经跑到 tohost。
+
+** 时序约定
+- 在时钟上升沿之前采样 =imem/dmem= 请求,上升沿之后把响应寄存一拍送回,
+  因此访存响应固定延迟 1 拍,没有 =resp.ready= 反压。
+- 提交端口有两个槽,按槽序 0、1 依次比对,所以同拍提交两条时的顺序以槽序为准。
+- 内存写由 dmem 写请求驱动 =MemModel=;提交端口的 =debug_store= 用来生成事件、判断 tohost,并与 Spike 的 store 比对。
+- 线上 =size= 只有 2 位,=MT_D=4= 被截成 0,所以 0=D、1=B、2=H、3=W,
+  =size_to_mask= 按这个映射。
+
+** 当前覆盖范围与已知缺口
+- (已更新,见文首)现在比较 PC、指令字、寄存器写值和 store;只有一个 118 条提交的程序跑过,覆盖面有限。
+- 不覆盖 CSR/trap:Spike 的 ISA 是 ="RV64I"=,没有 Zicsr 与 M 态;ecall/mret 在 =debug_commit= 里是普通提交,
+  与 Spike 的 trap 语义不同。要比对 rv64ui-p 之类的测试,需要先改这两点。
+- =main.cpp= 要求两个参数(=<elf> <bin>=),但 =Makefile= 的 =run= 目标只传 =$(BIN)=
+  一个文件,两者对不上,需要统一。
+- =Makefile= 的 =spike-smoke= 目标引用 =diff-test/spike_smoke.cpp=,该文件不在仓库里
+  (=build/spike_smoke= 二进制还在),目标现在无法重新构建。
+- clangd 对 =main.cpp= 报 =VMyCoreTop.h= 找不到、=Verilated= 未声明等错误,
+  是因为 Verilator 生成头文件不在索引路径里,Verilator 实际构建能通过。
+  它同时报 =SpikeAdapter= 构造函数不匹配,我没有单独核实,推测是同一原因的连带错误。
+
+* 问题 1:ROB bubble 死锁
+** 现象
+10000+ 周期超时,只提交 4 条。
+** 根因
+为了让 difftest 不输出 bubble,在提交条件里加了 =rob_inst_valid(head)=。
+bubble 分配时 =busy=1、=complete=1、=inst_valid=0=,于是头指针永远停在 bubble 上。
+** 修复
+提交条件改回 =!busy || (complete && !exc)=。过滤 bubble 只放在 difftest 输出端
+(=debug_commit.valid= 仍带 =rob_inst_valid=)。
+** 教训
+"提交"和"向 difftest 报告"是两个概念,过滤条件不要混进推进头指针的逻辑。
+
+* 问题 2:前端队列丢包
+** 现象
+order 61 期望 =0x40=(循环末尾 =bne=),DUT 提交了 =0x30=。
+** 排查过程
+1. 误判:怀疑 =can_commit_1= 提交了上一圈的旧 ROB 项(见问题 4)。
+2. 加 =[BE-FE]=、=[BE-DEC]=、=[BE-REN]= 三级探针,逐拍对比 PC 序列,后端没有丢包。
+3. 看 =[FQ-DROP]=:3 次(周期 73、84、94),每次都与 =[BE-STALL]= 同拍。
+** 根因
+请求在周期 t 发出,包在 t+1 才进 IF2 并入队。=if1_ready= 只看 =fq.io.enq.ready=,
+没有算上这个飞行中的包。后端反压把队列填满后,包到了入队时 =enq.ready=0=,直接丢弃。
+** 修复
+=if1_ready= 改为 =((fq.io.count +& if2_valid) < fqEntries.U) && imem.req.ready=。
+8 个队列位置全部可用。=if2_valid= 提前声明为 =RegInit=,避免前向引用。
+** 评估过的备选方案
+- skid buffer:多约 250 位寄存器,=if1_ready= 仍要门控,收益没有。
+- IF2 保持当前包:imem 响应只有一拍,要自己存数据,且改变 imem 契约(以后接 cache 要加 =resp.ready=)。
+** 意外
+=Frontend.scala= 里有 =assert(!enq_drop)=,但仿真没有因此停止。原因未查。
+这使得丢包被悄悄放过,是待处理项。
+
+* 问题 3:BTB 误命中包内起点之前的表项
+** 现象
+循环退出时的误预测。重定向到 =0x44=(=0x40= 分支的 fall-through),
+之后取指跳回 =0x30=,漏了 =0x48=。
+** 根因
+BTB 按 8 字节包索引,=0x40= 和 =0x44= 同包同索引。重定向到 =0x44= 时
+=pc_reg(2)=1=,而表项记录的分支在 slot 0,位于取指起点之前,本次根本不会执行。
+IF1 仍按命中把 =pc_reg= 改成 =0x30=,但入队的包里 =pred_taken=0=,两者不一致。
+** 修复
+=btb_hit= 增加条件 =!(pc_reg(2) && !btb_slot(idx))=,代码处有注释。
+** 已知限制
+每个 8 字节包只有一个 BTB 表项,同包两个分支会互相覆盖。只影响预测精度,不会错误提交。
+
+* 问题 4:日志造成的误判
+** 现象
+=[ROB-CMT]= 显示提交的 =head_1= 像是上一圈的旧项,看起来 head 追过了 tail。
+** 根因
+=[ROB-CMT]= 打印的 =rob_pc= 是同一拍写入之前的旧值。ROB 满时同一拍既提交 =head=
+又给同一项分配,PC 看起来像旧的。=busy/complete= 都为 1,=count= 最大 15,没有越界。
+** 教训
+读寄存器型数组的探针要想清楚读到的是写前值还是写后值。
+此误判导致一度建议加 =count >= 2= 的提交防御,后来确认不需要。
+
+* 调试方法与工具
+** 探针命名与周期计数
+| 前缀         | 位置                 | 周期计数器 |
+|--------------+----------------------+------------|
+| =[IF1]=、=[FQ-*]= | =Frontend.scala=     | =cyc=      |
+| =[BE-*]=     | =be-pipeline.scala=  | =pcyc=     |
+| =[ROB-*]=    | =rob.scala=          | =rcyc=     |
+三个计数器都从复位开始,应当同步。
+** 有效的做法
+- 逐级对比流水线各级的 PC 序列,定位"在哪一级消失"。
+- 用 =[ROB-ALLOC]= 的 =fire=1= 数量对应 =[BE-REN]=。
+- 先统计丢包类事件(=FQ-DROP=),比逐拍对齐入队和出队更可靠。
+** 构建流程
+=make sv=,然后 =rm -rf build/obj && make sim=,再运行仿真。
+波形在 =build/wave.fst=。
+
+* 其他发现(2026-11-19 核对后的状态)
+| 项目                                              | 状态                                                              |
+|---------------------------------------------------+-------------------------------------------------------------------|
+| =assert(!enq_drop)= 没有让仿真停止                | 很可能已解决(Makefile bind 了 verification 层),未专门验证       |
+| 调试探针很多,日志量大                            | *未处理*,仍然每周期刷屏                                          |
+| 测试仍 =import chiseltest._=                      | 已解决:旧测试已删除,改为 ChiselSim 的 =IsaSpec=                  |
+| =BenchmarkSpec= 硬编码 hex 路径                   | 已消失(该文件已删除)                                             |
+| CI 仍运行 =sbt test=                              | *未处理*,=.github/workflows/test.yml= 仍用 =sbt= 和 =sed build.mill= |
+| README 称"无分支预测器",IPC≈0.428 已过时          | *未处理*                                                          |
+| 异常冲刷会重定向到 PC 0                           | *未处理*(CSR/ecall/mret 走独立的 =csr_fire= 路径,不受影响)       |
+| =debug_commit_data= 读 PRF 可能被覆盖             | 对 difftest 已无影响(用 =debug_commit.wdata=)                    |
+| IDE 对 =main.cpp= 报 =VMyCoreTop.h= 找不到        | 非真错误(Verilator 生成文件不在 clangd 路径)                     |
+| 修改 =rob.scala= 探针时 =io.flush_mispredict= 不存在 | 仍成立,改前先确认信号名                                          |
+| =Makefile= =run= 目标只传一个参数,与 =main.cpp= 不符 | *未处理*(Makefile 注释已承认,日常请用 =make difftest=)          |
+| =Makefile= =spike-smoke= 目标                     | *无法构建*:引用的 =diff-test/spike_smoke.cpp= 不在仓库            |

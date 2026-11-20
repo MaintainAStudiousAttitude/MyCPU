@@ -94,6 +94,7 @@ trait ScalaOpConsts
     val IS_J   = 4  // UJ-Type (J/JAL)
     val IS_N   = 5  // No immediate (zeros immediate)
     val IS_F3  = 6  // funct3
+    val IS_Z   = 7  // CSR zimm (inst[19:15], zero-extended)
 
     //imm data
 

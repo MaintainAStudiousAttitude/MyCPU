@@ -6,7 +6,7 @@ import chisel3.util.experimental.loadMemoryFromFileInline
 
 import MyCPU.common._
 
-class TestHarness(hexPath: String = "test.hex")(implicit p: CoreParams)
+class SimSoc(hexPath: String = "")(implicit p: CoreParams)
 extends Module
 with MyCPU.common.constants.ScalaOpConsts {
   val io = IO(new Bundle {
@@ -16,6 +16,12 @@ with MyCPU.common.constants.ScalaOpConsts {
     val ipc_minstret  = Output(UInt(64.W))
     // 调试用：暴露 tohost 写入的数据，便于 testbench 打印
     val tohost_data   = Output(UInt(64.W))
+    // 内存后门加载口 (按 64-bit 字写入, 与 LSU 写互不冲突: 加载时核处于复位)
+    val load_valid    = Input(Bool())
+    val load_addr     = Input(UInt(17.W))
+    val load_data     = Input(UInt(64.W))
+    // tohost 地址 (由测试从 ELF 符号表读出)
+    val tohost_addr   = Input(UInt(64.W))
   })
 
   val core = Module(new MyCoreTop)
@@ -46,7 +52,7 @@ with MyCPU.common.constants.ScalaOpConsts {
 
   // --- 前端取指 ---
   val if_req = core.io.imem.req
-  // halt 后停止接收新的取指请求，流水线自然排空
+ // halt 后停止接收新的取指请求，流水线自然排空
   core.io.imem.req.ready := !halt_reg
 
   val if_word_addr = if_req.bits.addr(19, 3)
@@ -93,6 +99,10 @@ with MyCPU.common.constants.ScalaOpConsts {
     sim_mem.write(lsu_word_addr, final_wdata)
   }
 
+  when(io.load_valid) {
+    sim_mem.write(io.load_addr, io.load_data)
+  }
+
   // 读数据打一拍
   core.io.dmem.resp.bits.data := RegNext(lsu_rd_data)
   core.io.dmem.resp.valid     := RegNext(lsu_fire && !is_write)
@@ -127,8 +137,7 @@ with MyCPU.common.constants.ScalaOpConsts {
   // ==========================================
   // 3. tohost 监听 (终止仿真)
   // ==========================================
-  val TOHOST_ADDR       = "h80001000".U(64.W)
-  val is_writing_tohost = lsu_fire && is_write && (lsu_req.bits.addr === TOHOST_ADDR)
+  val is_writing_tohost = lsu_fire && is_write && (lsu_req.bits.addr === io.tohost_addr)
 
   when(is_writing_tohost && !halt_reg) {
     val effective = Mux1H(Seq(
@@ -166,8 +175,37 @@ with MyCPU.common.constants.ScalaOpConsts {
     printf(p"[IF] addr=0x${Hexadecimal(if_req.bits.addr)}\n")
   }
   when(RegNext(if_fire)) {
-    printf(p"[IF-DATA] data=0x${Hexadecimal(core.io.imem.resp.bits.data)}\n") 
+    printf(p"[IF-DATA] data=0x${Hexadecimal(core.io.imem.resp.bits.data)}\n")
   }
   */
 
+}
+
+// 顶层: 软复位封装. 仿真时 SimSoc 内所有寄存器可被 soft_reset 复位, 内存内容保留
+class TestHarness(hexPath: String = "")(implicit p: CoreParams) extends Module {
+  val io = IO(new Bundle {
+    val soft_reset    = Input(Bool())
+    val load_valid    = Input(Bool())
+    val load_addr     = Input(UInt(17.W))
+    val load_data     = Input(UInt(64.W))
+    val tohost_addr   = Input(UInt(64.W))
+    val halt          = Output(Bool())
+    val success       = Output(Bool())
+    val ipc_mcycle    = Output(UInt(64.W))
+    val ipc_minstret  = Output(UInt(64.W))
+    val tohost_data   = Output(UInt(64.W))
+  })
+
+  val soc = withReset(reset.asBool || io.soft_reset) { Module(new SimSoc(hexPath)) }
+
+  soc.io.load_valid  := io.load_valid
+  soc.io.load_addr   := io.load_addr
+  soc.io.load_data   := io.load_data
+  soc.io.tohost_addr := io.tohost_addr
+
+  io.halt         := soc.io.halt
+  io.success      := soc.io.success
+  io.ipc_mcycle   := soc.io.ipc_mcycle
+  io.ipc_minstret := soc.io.ipc_minstret
+  io.tohost_data  := soc.io.tohost_data
 }

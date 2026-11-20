@@ -1,0 +1,87 @@
+#+TITLE: SoC / 双核 / Linux 路线图
+#+DATE: 2026-11-19
+#+LAST-UPDATE: 2026-11-20
+#+STARTUP: overview
+
+* 目标与状态
+最终目标:双核 RV64 处理器,带缓存一致性;可选目标:运行 Linux。
+本文记录 2026-11-19 讨论后的决定与阶段划分。*只是路线图,不涉及 RTL 改动*,各阶段具体设计开展时再单独写文档。
+
+** 进度摘要
+| 阶段 | 状态       | 基线           | 备注                                                 |
+|------+------------+----------------+------------------------------------------------------|
+| 0    | *已完成*   | 47/53 rv64ui-p | A 类(字右移)4+、C 类(fence.i)1、simple 等 42 个通过 |
+|      |            |                | 6 个 B 类失败(访存顺序)按计划留阶段 4 修复          |
+| 1    | 待开始     | -              | 精确异常与 M-mode 中断                              |
+| 2-7+ | 规划中     | -              | -                                                   |
+
+* 已确认的决定
+| 项目           | 决定                                                                                         |
+|----------------+----------------------------------------------------------------------------------------------|
+| 缓存一致性     | 要做一致性版本,不走"共享区 non-cacheable"的简化方案                                        |
+| 一致性中枢     | *无 L2 的 Broadcast Hub*(无目录,向所有 client 广播 Probe),先做这个;有板上余量再考虑 L2 |
+| 总线协议       | TileLink 为基础,DDR 经 AXI 转接口接 Zynq PS                                                  |
+| LSU            | 整体重做(原计划内)。B 类访存顺序缺陷不再修补,由重做取代                                    |
+| 软件目标       | 双核裸机是完整里程碑;Linux 保持可选                                                          |
+| cache 时机     | 最小 SoC 之后、双核之前                                                                      |
+
+* 暂缓的决定
+- *TileLink 的实现方式*(用 rocket-chip 的 =tilelink= 包,还是自写子集):搁置,*等现有 debug 工作结束后再定*。
+  - 倾向:自写子集(不绑定 rocket-chip 的 Chisel/Scala 版本)。
+  - 未验证:rocket-chip 能否在当前 Mill + Chisel 7.16 + Scala 2.13.18 下编译。定之前需要先验证。
+- LSU 的详细设计(转发、违例重放、MSHR、LR/SC 等):等阶段 4 具体开展时再展开。下面"LSU 重做的设计范围"只是备忘。
+
+* 阶段划分
+| 阶段 | 内容                                                                                 | 产出                    | 状态          |
+|------+--------------------------------------------------------------------------------------+-------------------------+---------------|
+| 0    | 修 A(字右移)、C(fence.i);冻结 rv64ui-p 基线。B 暂不修复,留阶段 4                    | 核正确,有回归基线       | *✓ 已完成*    |
+| 1    | 精确异常与中断:修 =flush_pipeline=、通用 trap 端口(mcause/mepc/mtval)、rv64mi       | 异常正确                | 待开始        |
+| 2    | 最小 SoC:BRAM + UART + CLINT(mtime/IPI),单核裸机,轮询加定时器中断;上板              | 有 IPC 与资源/时序数据  | 待开始        |
+| 3    | M、A 扩展,Zifencei                                                                   | rv64um/ua 通过          | 待开始        |
+| 4    | LSU 重做 + I/D cache,接口改 TL-C                                                     | 能跑 DDR 上的大程序前提 | 待开始        |
+| 5    | Broadcast Hub + AXI 桥接 Zynq PS DDR                                                 | DDR 可用                | 待开始        |
+| 6    | 双核:第二个核的 TL 主口、IPI、mhartid                                                | 双核裸机                | 待开始        |
+| 7+   | S 态、Sv39 MMU、PLIC、OpenSBI、设备树、Linux                                         | 可选                    | 待开始        |
+顺序约束:1 必须在 7 之前;1 最好在 3、4 之前。2 到 4 的顺序可以按板上数据调整。
+阶段 2 的接口:是否直接用 TL-UL 取决于上面"暂缓的决定"。在它定下之前,阶段 2 沿用 =SimpleMemIO=。
+
+** 阶段 0 完成记录(2026-11-20)
+- *基线*: 47/53 rv64ui-p 通过。
+  - A 类(字右移):srliw、srlw、sraiw、sraw 通过。
+  - C 类(fence.i):rv64ui-p-fence_i 通过。
+  - B 类(访问顺序):sb、sh、sd、sw、st_ld、ld_st 失败,根因已确认(load 越过未执行的老 store),按计划留阶段 4 LSU 重做时修复。
+  - 其余 42 个测试(simple、算术逻辑、分支跳转等)保持通过。
+- *改动*: =alu.scala=(字右移操作数规整)、=decode.scala=(fence.i 标记)、=lsu.scala=(c_sq_empty 信号)、=rob.scala=(fence.i 检测与等待)、=be-pipeline.scala=(连线)。
+- *文档*: =docs/m-mode-progress-notes.org= 已记录 A、B、C 的修复过程与根因分析。
+- *下一步*: 进入阶段 1(精确异常)。
+
+* 阶段 2 接口预留(现在就该考虑,事后改动贵)
+- 请求/响应的可变延迟:给 =SimSoc= 的内存模型加随机延迟,同时验证以下待核对点:
+  - 取指:=Frontend.scala= 的 =flush_in_flight= 只覆盖 1~2 拍,多周期 imem 下迟到的响应可能被当成新的取指结果。*未验证*。
+  - LSU:load 在 =req.fire= 同拍进入 =s_WAIT_MEM=,总线延后 ready 时请求能否保持,*未验证*。
+- store 写完成响应(现在 =resp= 只对读有效)。
+- 字节掩码 =wstrb=(现在由 testHarness 做读改写)。
+- cacheable / non-cacheable 地址区间。MMIO 的 load 不能推测发射,只在 ROB 头部执行,目前没有这个机制。
+- 取指不写死 8 字节单拍,为整行 refill 留余地。
+
+* LSU 重做的设计范围(备忘,细节待阶段 4)
+- Load Queue + Store Queue,按年龄排序;load 对更老 store 的转发。
+- 内存序违例检测与重放。
+- 非阻塞 D-cache + MSHR。
+- 收到 Probe 时,对已发射未提交且命中该行的 load 做重放或冲刷。
+- LR/SC 保留集;AMO 在 cache 行内执行(要求 Modified 状态)。
+- MMIO 路径:只在 ROB 头部发射,走 TL-UL。
+- =fence= 排空 store buffer;=fence.i= 排空 store buffer 并使本核 I-cache 失效(跨核 fence.i 由软件 IPI 完成,硬件不要求 I/D 一致)。
+- PTW 访存走 D-cache(阶段 7 用,接口预留)。
+
+* Broadcast Hub 备忘
+- 2 个 client(两核的 D-cache)加 I-cache 的只读口;无目录,Acquire 时向其余 client 广播 Probe,收齐 ProbeAck 后再响应。
+- 优点:不需要目录和 L2,状态少,适合 2 核。缺点:每次 Acquire 都要探测对方核,带宽和延迟随核数恶化;后续要扩核或要 L2 时需要替换。
+- 它是否要缓冲 Release/ProbeAck 带的数据,以及与 AXI 桥的接口,待 TL 实现方式确定后设计。
+- 验证:需要多核随机并发测试(读写、AMO、LR/SC 压力),以及 TL 协议规则断言(可参考 =sv_verify_plan.org= 的思路)。
+
+* 风险(推断,未核实)
+- *资源*:xc7z020 约 53k LUT、140 个 BRAM36。双核 + 双 L1 + TL 互连 + Hub 可能逼近上限。阶段 2 用 Vivado 给单核出资源和时序报告作为预算依据;必要时缩 ROB/IQ/PRF。
+- *时序*:README 的 WNS +0.175 ns @ 15 ns 早于 BTB 和 CSR 改动,需要重测。一致性状态机不要成为关键路径。
+- *验证*:difftest 目前只支持单核,Spike 配置为 RV64I;阶段 1 后需要配 M/A/Zicsr,多核一致性另需方法。
+- *上板前*:每周期 =printf= 探针必须关掉。

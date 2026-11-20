@@ -1,0 +1,54 @@
+PASS rv64ui-p-add                 cycles=996   
+PASS rv64ui-p-addi                cycles=684   
+PASS rv64ui-p-addiw               cycles=654   
+PASS rv64ui-p-addw                cycles=991   
+PASS rv64ui-p-and                 cycles=1018  
+PASS rv64ui-p-andi                cycles=585   
+PASS rv64ui-p-auipc               cycles=440   
+PASS rv64ui-p-beq                 cycles=873   
+PASS rv64ui-p-bge                 cycles=945   
+PASS rv64ui-p-bgeu                cycles=1016  
+PASS rv64ui-p-blt                 cycles=882   
+PASS rv64ui-p-bltu                cycles=957   
+PASS rv64ui-p-bne                 cycles=849   
+PASS rv64ui-p-fence_i             cycles=743   
+PASS rv64ui-p-jal                 cycles=425   
+PASS rv64ui-p-jalr                cycles=596   
+PASS rv64ui-p-lb                  cycles=615   
+PASS rv64ui-p-lbu                 cycles=615   
+PASS rv64ui-p-ld                  cycles=891   
+FAIL rv64ui-p-ld_st               cycles=399    tohost=0x5 TESTNUM=2
+PASS rv64ui-p-lh                  cycles=658   
+PASS rv64ui-p-lhu                 cycles=650   
+PASS rv64ui-p-lui                 cycles=409   
+PASS rv64ui-p-lw                  cycles=653   
+PASS rv64ui-p-lwu                 cycles=658   
+PASS rv64ui-p-or                  cycles=1076  
+PASS rv64ui-p-ori                 cycles=612   
+FAIL rv64ui-p-sb                  cycles=400    tohost=0x5 TESTNUM=2
+FAIL rv64ui-p-sd                  cycles=416    tohost=0x5 TESTNUM=2
+FAIL rv64ui-p-sh                  cycles=401    tohost=0x5 TESTNUM=2
+PASS rv64ui-p-simple              cycles=386   
+PASS rv64ui-p-sll                 cycles=1093  
+PASS rv64ui-p-slli                cycles=686   
+PASS rv64ui-p-slliw               cycles=719   
+PASS rv64ui-p-sllw                cycles=1073  
+PASS rv64ui-p-slt                 cycles=987   
+PASS rv64ui-p-slti                cycles=644   
+PASS rv64ui-p-sltiu               cycles=644   
+PASS rv64ui-p-sltu                cycles=1009  
+PASS rv64ui-p-sra                 cycles=1020  
+PASS rv64ui-p-srai                cycles=659   
+PASS rv64ui-p-sraiw               cycles=712   
+PASS rv64ui-p-sraw                cycles=1067  
+PASS rv64ui-p-srl                 cycles=1084  
+PASS rv64ui-p-srli                cycles=664   
+PASS rv64ui-p-srliw               cycles=672   
+PASS rv64ui-p-srlw                cycles=1066  
+FAIL rv64ui-p-st_ld               cycles=402    tohost=0x5 TESTNUM=2
+PASS rv64ui-p-sub                 cycles=1004  
+PASS rv64ui-p-subw                cycles=986   
+FAIL rv64ui-p-sw                  cycles=20000  timeout
+PASS rv64ui-p-xor                 cycles=1028  
+PASS rv64ui-p-xori                cycles=555   
+==== 47/53 passed ====

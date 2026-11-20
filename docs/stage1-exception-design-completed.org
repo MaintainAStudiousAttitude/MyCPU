@@ -1,0 +1,112 @@
+#+TITLE: 阶段 1 异常框架实现完成记录
+#+DATE: 2026-11-21
+#+STARTUP: overview
+
+* 实现概览
+通用异常(非法指令等)处理框架已完成。异常在 ROB 提交时触发 s_walk 回滚后续指令,异常信息写入 CSR,重定向到 mtvec。
+
+* 改动清单
+
+** 1. bundles.scala - 添加 ExcInfo
+- 新增 =class ExcInfo=:包含 valid/cause/pc/tval 四个字段
+- 用于从 ROB 流向 CSR 文件
+
+** 2. csr.scala - 异常信息输入与处理
+- =CsrFileIO= 添加 =exc_info= 输入端口
+- =CsrFile= 中添加异常处理逻辑:
+  #+begin_src scala
+  when(io.exc_info.valid) {
+      mepc   := io.exc_info.pc
+      mcause := io.exc_info.cause
+      mtval  := io.exc_info.tval
+      mpie_bit := mie_bit
+      mie_bit  := false.B
+  }
+  #+end_src
+- 异常的优先级低于 ecall/mret(后者会覆盖前者)
+
+** 3. decode.scala - 异常原因编码
+- 非法指令 =exc_cause = 2=
+
+** 4. rob.scala - 异常提交核心逻辑
+*** 新增端口(RobIO)
+- =exc_redirect_valid=:异常重定向触发信号(单拍脉冲)
+- =exc_redirect_pc=:重定向目标地址(= mtvec)
+- =exc_info=:异常信息(cause/pc/tval)捆绑输出
+- **删除**:=flush_pipeline=(已被异常框架取代)
+
+*** 新增寄存器
+- =rob_exc_cause=:存储每条指令的异常原因码
+
+*** 异常提交逻辑(第 201-223 行)
+1. 检测:=exc_at_head = can_commit_0 && u0_exc && !is_walking=
+2. 触发:异常时进入 =s_walk=,保留异常指令(=target_ptr = head=)
+3. 重定向:=exc_redirect:=true.B= 保持一拍,输出 =mtvec=
+4. CSR 写入:同时输出 =exc_info= 给 CSR 文件
+
+*** 异常信息输出(第 482-485 行)
+#+begin_src scala
+exc_info_valid := exc_at_head && state === s_normal
+exc_info_cause := rob_exc_cause(head_0)
+exc_info_pc := rob_pc(head_0)
+exc_info_tval := 0.U
+#+end_src
+
+*** commit_count 修改(第 231-241 行)
+- 删除旧的 =is_flush= 逻辑
+- 异常时:=commit_count = 1= 只提交异常指令,后续指令被回滚
+
+** 5. be-pipeline.scala - 顶层连线与重定向
+*** 异常信息连线
+#+begin_src scala
+csr.io.exc_info := rob.io.exc_info
+#+end_src
+
+*** flush 信号统一
+- 删除独立的 =flush_pipeline=
+- 新增 =any_flush = rob.io.exc_redirect_valid || rob.io.csr_fire=
+- Issue/LSU 的 =flush= 改为 =any_flush=
+
+*** 重定向优先级(CSR > 分支 > 异常)
+#+begin_src scala
+io.redirect_valid := rob.io.csr_fire || alu.io.br_redirect || rob.io.exc_redirect_valid
+io.redirect_pc    := Mux(rob.io.csr_fire, rob.io.csr_redirect_pc,
+                       Mux(alu.io.br_redirect, alu.io.br_redirect_pc,
+                           rob.io.exc_redirect_pc))
+#+end_src
+
+* 验证结果
+- 编译通过 ✓
+- rv64ui-p 回归测试:**47/53 通过**(无退化)
+  - 6 个失败仍为 B 类访存顺序问题
+  - A 类(字右移)、C 类(fence.i)、其余 ALU/分支 均正常
+
+* 时序特性
+** 异常提交的时间线
+| 周期 | 事件 |
+|------+------|
+| T    | 异常指令到达 ROB head,=exc_at_head=true= |
+|      | 触发 =s_walk=,=exc_redirect:=true=,输出异常信息到 CSR |
+| T+1  | 回滚开始,=exc_redirect=false=(单拍清除) |
+| T+N  | 回滚完成(=walk_ptr==target_ptr=),=state=s_normal=,=commit_count=1= |
+| T+N+1| 异常指令提交,head 前进,重定向信号生效 |
+| T+N+2| 后续指令从 mtvec 开始取指 |
+
+* 设计原理
+1. **与 CSR/ecall 的一致性**:都通过 =s_walk= 回滚,都输出重定向信号,都在提交点执行
+2. **与分支误预测的区别**:
+   - 分支:立即触发(来自执行阶段),目标是分支的跳转地址
+   - 异常:在提交点检测,目标是 mtvec
+3. **优先级控制**:后面的 when 块会覆盖前面的,确保 csr_fire > exc_at_head
+4. **信息隔离**:异常原因通过 =exc_info= 捆绑输出,不需要新增 CSR 写端口
+
+* 阶段 1 后续工作
+1. **ebreak 异常**:添加 decode 识别,异常原因 = 3
+2. **取指未对齐**:前端检测未对齐分支目标,异常原因 = 0
+3. **访存未对齐**:LSU 检测未对齐地址,异常原因 = 4/6/5
+4. **rv64mi 测试**:验证各类异常
+5. **Difftest 对接**:trap 事件编码
+
+* 待优化项
+- 异常原因码目前只有非法指令(2),后续补充其他异常类型
+- mtval 暂时固定 0,后续根据异常类型填充(地址/指令等)

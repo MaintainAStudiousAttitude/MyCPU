@@ -80,8 +80,9 @@ with MyCPU.common.constants.RISCVConsts
       val u = slot_uop(i)
       val r = slot_ready(i)
       
-      // 注意这里：ALU 端口可以处理 ALU 和 BRU 指令
-      val is_alu_type = (u.fu_code === FC_ALU.U(FC_SZ.W)) || (u.fu_code === FC_BRU.U(FC_SZ.W))
+      // 注意这里：ALU 端口处理 ALU、BRU 和 CSR 指令 (CSR 只在这里取操作数)
+      val is_alu_type = (u.fu_code === FC_ALU.U(FC_SZ.W)) || (u.fu_code === FC_BRU.U(FC_SZ.W)) ||
+                        (u.fu_code === FC_CSR.U(FC_SZ.W))
       // LSU 端口只处理 MEM 指令
       val is_lsu_type = (u.fu_code === FC_MEM.U(FC_SZ.W))
 
