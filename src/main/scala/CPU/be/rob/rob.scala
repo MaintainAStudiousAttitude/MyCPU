@@ -184,6 +184,7 @@ class Rob(implicit p: CoreParams)
 
     // csr_fire: 包括 CSR 指令和 fence.i
     // fence.i 需要等 committed store queue 排空后才能提交并冲刷前端
+    // ebreak 不走 csr_fire, 它触发异常
     // 注: csr_inst 和 csr_is_fencei 的定义在 debug_rob_inst 初始化之后(第 400 行附近)
     val csr_can_fire = can_commit_0 && u0_is_csr && !u0_exc && !is_walking
     val csr_fire = WireDefault(false.B)  // 后续赋值
@@ -199,7 +200,11 @@ class Rob(implicit p: CoreParams)
     // =========================================================
     // 异常处理: 触发 s_walk 回滚后续指令, 异常指令保留并提交
     // =========================================================
-    val exc_at_head = can_commit_0 && u0_exc && !is_walking
+    // ebreak 通过 FC_CSR 路径但要触发异常: 检测到 ebreak 时设置 exc_cause=3
+    // 注: head_inst 的定义在 debug_rob_inst 初始化之后(第 400 行附近)
+    val ebreak_at_head = WireDefault(false.B)  // 后续赋值
+
+    val exc_at_head = (can_commit_0 && u0_exc && !is_walking) || ebreak_at_head
     val exc_redirect = RegInit(false.B)
     val exc_redirect_pc_reg = Reg(UInt(p.xLen.W))
 
@@ -430,11 +435,16 @@ class Rob(implicit p: CoreParams)
     val csr_is_sys   = csr_inst(14, 12) === 0.U      // 非 CSR 读写的 SYSTEM 指令
     val csr_is_ecall = csr_is_sys && csr_inst(31, 20) === 0.U
     val csr_is_mret  = csr_is_sys && csr_inst(31, 20) === "h302".U
+    val csr_is_ebreak = csr_is_sys && csr_inst(31, 20) === 1.U  // ebreak: inst[31:20]=0x001
     // fence.i: funct7[6:0]=0000001, funct3[2:0]=001, rs1=00000, rd=00000
     val csr_is_fencei = csr_inst(31, 25) === "b0000001".U && csr_inst(14, 12) === 1.U &&
                         csr_inst(19, 15) === 0.U && csr_inst(11, 7) === 0.U
-    // 完成 csr_fire 的赋值: fence.i 需要等 c_sq_empty
-    csr_fire := csr_can_fire && Mux(csr_is_fencei, io.c_sq_empty, true.B)
+
+    // [NEW] ebreak 检测 (用于异常处理)
+    ebreak_at_head := can_commit_0 && u0_is_csr && csr_is_ebreak && !is_walking
+
+    // 完成 csr_fire 的赋值: fence.i 需要等 c_sq_empty, ebreak 不走 csr_fire
+    csr_fire := csr_can_fire && !csr_is_ebreak && Mux(csr_is_fencei, io.c_sq_empty, true.B)
 
     io.csr_cmd.valid   := csr_fire
     io.csr_cmd.addr    := csr_inst(31, 20)
@@ -447,7 +457,8 @@ class Rob(implicit p: CoreParams)
 
     io.csr_fire         := csr_fire
     io.csr_redirect_pc  := Mux(csr_is_ecall, io.csr_mtvec,
-                               Mux(csr_is_mret, io.csr_mepc, rob_pc(head_0) + 4.U))
+                               Mux(csr_is_mret, io.csr_mepc,
+                                   Mux(csr_is_ebreak, io.csr_mtvec, rob_pc(head_0) + 4.U)))
     io.csr_wb_valid     := csr_fire && rob_rf_wen(head_0) && (rob_p_rd(head_0) =/= 0.U)
     io.csr_wb_pdst      := rob_p_rd(head_0)
     io.csr_wb_data      := io.csr_rdata
@@ -475,8 +486,9 @@ class Rob(implicit p: CoreParams)
     io.debug_commit(1).wdata := rob_result(head_1)
 
     // [NEW] 异常信息输出 (现在 rob_pc 已初始化)
+    // ebreak 特殊处理: cause=3, 其他异常使用 rob_exc_cause 的值
     exc_info_valid := exc_at_head && state === s_normal
-    exc_info_cause := rob_exc_cause(head_0)
+    exc_info_cause := Mux(ebreak_at_head, 3.U, rob_exc_cause(head_0))
     exc_info_pc := rob_pc(head_0)
     exc_info_tval := 0.U  // 阶段 1 暂不实现 tval
 }

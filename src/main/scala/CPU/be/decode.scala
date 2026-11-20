@@ -114,6 +114,7 @@ object DecodeTables
     val CSRRCI = BitPat("b????????????_?????_111_?????_1110011")
     val ECALL  = BitPat("b000000000000_00000_000_00000_1110011")
     val MRET   = BitPat("b001100000010_00000_000_00000_1110011")
+    val EBREAK = BitPat("b000000000001_00000_000_00000_1110011")
     // FENCE 族指令: fence 和 fence.i
     // fence.i 会走 CSR 路径在 ROB 提交点串行执行,实现内存序与指令同步
     val FENCE  = BitPat("b????????????_?????_000_?????_0001111")
@@ -208,6 +209,8 @@ object DecodeTables
         // ecall / mret: 第一步只译码, 同走 FC_CSR; 第二步由 ROB 按 inst 区分
         ECALL  -> List(Y, FC_CSR.U, ALU_OR.U, OP1_ZERO.U, OP2_ZERO.U, N, N, N, IS_N.U, MC_X.U, MT_X.U, X, N),
         MRET   -> List(Y, FC_CSR.U, ALU_OR.U, OP1_ZERO.U, OP2_ZERO.U, N, N, N, IS_N.U, MC_X.U, MT_X.U, X, N),
+        // ebreak: 环境断点 (cause=3), 走 FC_CSR 路径在 ROB 提交点串行执行
+        EBREAK -> List(Y, FC_CSR.U, ALU_OR.U, OP1_ZERO.U, OP2_ZERO.U, N, N, N, IS_N.U, MC_X.U, MT_X.U, X, N),
 
         // FENCE: 按 nop (addi x0,x0,0) 处理
         FENCE  -> List(Y, FC_ALU.U, ALU_ADD.U, OP1_ZERO.U, OP2_ZERO.U, N, N, N, IS_N.U, MC_X.U, MT_X.U, X, N),
