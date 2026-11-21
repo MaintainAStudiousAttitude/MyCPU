@@ -1,2 +1,0 @@
-FAIL rv64mi-p-illegal             cycles=385    tohost=0x5 TESTNUM=2
-==== 0/1 passed ====

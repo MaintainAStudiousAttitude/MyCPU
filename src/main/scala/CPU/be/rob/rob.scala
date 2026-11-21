@@ -86,6 +86,7 @@ class Rob(implicit p: CoreParams)
     val rob_complete = RegInit(VecInit(Seq.fill(p.numRobEntries)(false.B)))
     val rob_exc = RegInit(VecInit(Seq.fill(p.numRobEntries)(false.B)))
     val rob_exc_cause = RegInit(VecInit(Seq.fill(p.numRobEntries)(0.U(p.xLen.W))))
+    val rob_exc_tval = RegInit(VecInit(Seq.fill(p.numRobEntries)(0.U(p.xLen.W))))  // [NEW] mtval 值
     val rob_inst_valid = RegInit(VecInit(Seq.fill(p.numRobEntries)(false.B)))
 
     val rob_rf_wen = RegInit(VecInit(Seq.fill(p.numRobEntries)(false.B)))
@@ -372,6 +373,7 @@ class Rob(implicit p: CoreParams)
         )
         // [NEW] 记录异常原因 (alloc 时)
         rob_exc_cause(i) := Mux(is_alloc, alloc_uop.exc_cause, rob_exc_cause(i))
+        rob_exc_tval(i) := Mux(is_alloc, alloc_uop.exc_tval, rob_exc_tval(i))  // [NEW] 记录 mtval
         rob_rf_wen(i) := Mux(is_alloc, alloc_uop.rf_wen && alloc_uop.valid, rob_rf_wen(i))
         rob_is_store(i) := Mux(
           is_alloc,
@@ -487,8 +489,9 @@ class Rob(implicit p: CoreParams)
 
     // [NEW] 异常信息输出 (现在 rob_pc 已初始化)
     // ebreak 特殊处理: cause=3, 其他异常使用 rob_exc_cause 的值
+    // mtval: 取指未对齐填目标地址、非法指令填指令本身、其他填 tval
     exc_info_valid := exc_at_head && state === s_normal
     exc_info_cause := Mux(ebreak_at_head, 3.U, rob_exc_cause(head_0))
     exc_info_pc := rob_pc(head_0)
-    exc_info_tval := 0.U  // 阶段 1 暂不实现 tval
+    exc_info_tval := rob_exc_tval(head_0)  // [NEW] 使用记录的 tval (取指未对齐地址或非法指令)
 }

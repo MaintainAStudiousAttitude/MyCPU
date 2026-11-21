@@ -117,17 +117,25 @@ class FrontEnd(implicit p: CoreParams)
 
     val inst1_valid = !inst0_pred_taken
 
+    // [NEW] 取指未对齐检测: 分支目标低 2 位非零
+    // RISC-V 要求指令地址 4 字节对齐, 否则触发 instruction address misaligned (cause=0)
+    val pred_target_misaligned = if2_pred_target(1, 0) =/= 0.U
+
     fq.io.enq.bits(0).pc := if2_pc_reg & (~7.U(p.xLen.W))
     fq.io.enq.bits(0).inst := inst0
     fq.io.enq.bits(0).valid := inst0_valid
     fq.io.enq.bits(0).pred_taken := inst0_pred_taken
     fq.io.enq.bits(0).pred_target := if2_pred_target
+    fq.io.enq.bits(0).exc := if2_pred_taken && pred_target_misaligned && inst0_pred_taken
+    fq.io.enq.bits(0).exc_cause := 0.U  // instruction address misaligned
 
     fq.io.enq.bits(1).pc := (if2_pc_reg & (~7.U(p.xLen.W))) + 4.U
     fq.io.enq.bits(1).inst := inst1
     fq.io.enq.bits(1).valid := inst1_valid
     fq.io.enq.bits(1).pred_taken := if2_pred_taken && (if2_pred_slot === true.B) && inst1_valid
     fq.io.enq.bits(1).pred_target := if2_pred_target
+    fq.io.enq.bits(1).exc := if2_pred_taken && pred_target_misaligned && (if2_pred_slot === true.B) && inst1_valid
+    fq.io.enq.bits(1).exc_cause := 0.U  // instruction address misaligned
 
     dontTouch(fq.io.enq.bits)
     val cyc = RegInit(0.U(32.W))

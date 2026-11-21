@@ -12,6 +12,10 @@ extends Bundle
     val pc = UInt(p.xLen.W)
     val valid = Bool() // to deal with unaligned branch target
 
+    // [NEW] 取指异常信息
+    val exc = Bool()   // 取指异常（未对齐）
+    val exc_cause = UInt(p.xLen.W)  // cause=0 for fetch misaligned
+
     //bp
     val pred_taken = Bool()
     val pred_target = UInt(p.xLen.W)

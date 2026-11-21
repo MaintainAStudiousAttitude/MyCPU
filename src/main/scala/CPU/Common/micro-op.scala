@@ -66,6 +66,7 @@ with MyCPU.common.constants.RISCVConsts
     //exception
     val exception = Bool()
     val exc_cause = UInt(p.xLen.W)
+    val exc_tval = UInt(p.xLen.W)  // [NEW] mtval 值: 非法指令填指令本身, 地址异常填地址
 
     //bp
     val pred_taken = Bool()

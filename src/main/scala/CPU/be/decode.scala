@@ -267,7 +267,8 @@ object DecodeLogicCore
 extends MyCPU.common.constants.ScalaOpConsts
 with MyCPU.common.constants.RISCVConsts
 {
-    def apply(inst: UInt, pc: UInt, valid: Bool, pred_taken: Bool, pred_target: UInt)(implicit p: CoreParams): MicroOp= {
+    def apply(inst: UInt, pc: UInt, valid: Bool, pred_taken: Bool, pred_target: UInt,
+              fetch_exc: Bool, fetch_exc_cause: UInt)(implicit p: CoreParams): MicroOp= {
         val uop = Wire(new MicroOp)
         val ctrl = Wire(new CtrlSigs)
 
@@ -283,7 +284,7 @@ with MyCPU.common.constants.RISCVConsts
 
         uop.op1_sel := ctrl.OP1_SEL
         uop.op2_sel := ctrl.OP2_SEL
-        
+
         uop.imm_sel := ctrl.IMM_SEL
         val imm_generated = MuxLookup(ctrl.IMM_SEL, 0.U)(Seq(
             IS_I.U -> ImmI(inst),
@@ -323,9 +324,13 @@ with MyCPU.common.constants.RISCVConsts
 
         uop.rob_idx := 0.U
 
-        // 异常: 非法指令的 cause=2 (Illegal instruction)
-        uop.exception := !ctrl.LEGAL
-        uop.exc_cause := Mux(!ctrl.LEGAL, 2.U(p.xLen.W), 0.U(p.xLen.W))
+        // [NEW] 异常优先级: 取指异常 > 非法指令
+        // 取指异常 (fetch_exc): cause=0 (instruction address misaligned), tval=目标地址
+        // 非法指令 (!ctrl.LEGAL): cause=2 (illegal instruction), tval=指令本身
+        val decode_exc = !ctrl.LEGAL
+        uop.exception := fetch_exc || decode_exc
+        uop.exc_cause := Mux(fetch_exc, fetch_exc_cause, Mux(decode_exc, 2.U(p.xLen.W), 0.U(p.xLen.W)))
+        uop.exc_tval := Mux(fetch_exc, pred_target, Mux(decode_exc, inst, 0.U(p.xLen.W)))
 
         uop.pred_taken  := pred_taken
         uop.pred_target := pred_target
@@ -352,7 +357,8 @@ with MyCPU.common.constants.RISCVConsts
     {
         val in_pkg = io.enq.bits(w)
 
-        val uop = DecodeLogicCore(in_pkg.inst, in_pkg.pc, in_pkg.valid, in_pkg.pred_taken, in_pkg.pred_target)
+        val uop = DecodeLogicCore(in_pkg.inst, in_pkg.pc, in_pkg.valid, in_pkg.pred_taken, in_pkg.pred_target,
+                                   in_pkg.exc, in_pkg.exc_cause)
 
         uop.br_type := Seq(
             (DecodeTables.BEQ  , B_EQ ),
