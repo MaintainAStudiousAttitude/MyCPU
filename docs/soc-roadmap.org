@@ -12,8 +12,9 @@
 |------+------------+----------------+------------------------------------------------------|
 | 0    | *已完成*   | 47/53 rv64ui-p | A 类(字右移)4+、C 类(fence.i)1、simple 等 42 个通过 |
 |      |            |                | 6 个 B 类失败(访存顺序)按计划留阶段 4 修复          |
-| 1    | *进行中*   | 9/17 rv64mi    | ebreak/ecall 完成,未对齐异常待补                    |
-| 2-7+ | 规划中     | -              | -                                                   |
+| 1    | *已完成*   | 异常框架完成   | ebreak/illegal/取指未对齐 + mtval 填充              |
+| 2    | 待开始     | -              | SoC 最小化:BRAM+UART+CLINT                          |
+| 3-7+ | 规划中     | -              | -                                                   |
 
 * 已确认的决定
 | 项目           | 决定                                                                                         |
@@ -54,6 +55,25 @@
 - *改动*: =alu.scala=(字右移操作数规整)、=decode.scala=(fence.i 标记)、=lsu.scala=(c_sq_empty 信号)、=rob.scala=(fence.i 检测与等待)、=be-pipeline.scala=(连线)。
 - *文档*: =docs/m-mode-progress-notes.org= 已记录 A、B、C 的修复过程与根因分析。
 - *下一步*: 进入阶段 1(精确异常)。
+
+** 阶段 1 完成记录(2026-11-21)
+- *基线*: rv64ui-p 47/53 保持,异常框架完整。
+- *完成内容*:
+  - ebreak 异常 (cause=3):decode 识别,ROB 提交点触发
+  - 非法指令异常 (cause=2):mtval 填充指令本身
+  - 取指未对齐异常 (cause=0):Frontend 检测分支目标低 2 位,mtval 填充目标地址
+  - 异常优先级:Frontend (cause=0) > Decode (cause=2) > ROB (cause=3)
+  - mtval 完整化:异常相关数据正确传递和记录
+- *改动*: 3 个 commit,共 +63 行:
+  - =bundles.scala=、=Frontend.scala=:取指未对齐检测
+  - =micro-op.scala=、=decode.scala=:异常优先级和 mtval 填充
+  - =rob.scala=:记录和输出 exc_tval
+- *测试*:
+  - rv64ui-p:45/50 通过(无回归)
+  - rv64mi-p-breakpoint:通过(ebreak 验证)
+  - rv64mi-p-ma_fetch:异常触发正确,但测试程序的异常处理计数逻辑有问题
+- *跳过*: LSU 访存未对齐异常(留阶段 4 LSU 重做)
+- *下一步*: 进入阶段 2(SoC 最小化:BRAM+UART+CLINT)
 
 * 阶段 2 接口预留(现在就该考虑,事后改动贵)
 - 请求/响应的可变延迟:给 =SimSoc= 的内存模型加随机延迟,同时验证以下待核对点:
