@@ -410,3 +410,65 @@ fence.i 通过 decode 标记为 FC_CSR,复用 CSR 指令的串行提交机制。
 4. rv64mi 测试验证
 5. difftest 事件编码
 
+
+* 2026-11-21:ebreak 异常实现完成
+
+** 实现内容
+- 在 decode 中识别 EBREAK (imm[11:0]=0x001, funct3=0)
+- EBREAK 路由到 FC_CSR 但触发异常而不是正常 CSR 执行
+- 在 ROB 提交点检测到 ebreak 时,设置 exc_cause=3
+- 与通用异常框架统一:进 s_walk 回滚后续指令,重定向到 mtvec
+
+** 验证
+- rv64ui-p 基线保持 47/53 (无回归)
+- rv64mi-p-breakpoint 通过
+
+* 2026-11-21:rv64mi 测试初步结果
+
+** 总体成绩:9/17 通过 (53%)
+
+** 通过的测试 (9 个)
+| 测试              | 说明                      |
+|-------------------|---------------------------|
+| breakpoint        | ebreak 异常处理正确       |
+| csr               | CSR 读写基本正确          |
+| scall             | ecall 异常跳转正确        |
+| mcsr              | M 态 CSR 寄存器访问       |
+| lh-misaligned     | 半字 load 未对齐(通过)    |
+| lw-misaligned     | 字 load 未对齐(通过)      |
+| instret_overflow  | 指令计数器溢出            |
+| pmpaddr           | 物理内存保护地址寄存器    |
+| zicntr            | 性能计数器 Zicntr 扩展    |
+
+** 失败的测试 (8 个)
+| 测试              | 原因           | 优先级 |
+|-------------------|----------------|--------|
+| illegal           | 非法指令异常失败 | 中    |
+| ld-misaligned     | 双字 load 未对齐 | 高    |
+| sd-misaligned     | 双字 store 未对齐| 高    |
+| sh-misaligned     | 半字 store 未对齐| 高    |
+| sw-misaligned     | 字 store 未对齐 | 高    |
+| ma_addr           | 访存地址未对齐测试 | 高 |
+| ma_fetch          | 取指未对齐    | 高    |
+| sbreak            | S 态 ebreak (我们只做 M 态) | 低  |
+
+** 分析
+1. *未对齐异常是关键缺口*:6 个失败与访存/取指未对齐直接相关
+   - store 类 (sw/sh/sd-misaligned): 需要 LSU 检测地址未对齐,生成异常
+   - load 类 (ld-misaligned): 需要 LSU 检测地址未对齐,生成异常
+   - fetch (ma_fetch): 需要前端检测分支目标未对齐,生成异常
+   - ma_addr: 综合测试未对齐
+
+2. *illegal 指令异常有问题*:可能原因
+   - decode 时非法指令标记不足
+   - 异常优先级或异常信息传递有缺陷
+   - 测试中还有其他指令类型未覆盖
+
+3. *S 态指令暂不支持*:sbreak timeout,但我们只做 M 态,符合预期
+
+** 建议优先级
+1. 高 - 修复 store/load 未对齐异常 (5 个测试)
+2. 高 - 修复取指未对齐异常 (1 个测试)  
+3. 中 - 调查 illegal 指令异常失败
+4. 低 - S 态指令 (不在本阶段目标内)
+
