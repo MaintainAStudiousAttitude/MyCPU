@@ -1,0 +1,371 @@
+#+TITLE: 文档精简方案
+#+DATE: 2026-11-22
+#+STARTUP: overview
+
+* 问题分析
+
+## 当前方案的问题
+
+**文档过多**：
+- 原计划：15 份文档，~7500 行
+- 问题：过度拆分，查找困难，维护成本高
+
+**重复内容**：
+- TL-UH 详细规范（A）+ 状态机（B）+ 边界条件（C）→ 可合并为 1 份
+- Frontend 改造（E）+ LSU 改造（F）→ 可合并为 1 份
+- TL→AXI4 UH 桥（H）+ C 桥（I）→ 可合并为 1 份
+
+---
+
+* 精简方案
+
+## 新文档结构（6 份核心文档）
+
+### ✅ 已完成（2 份）
+
+| # | 文档 | 内容 | 行数 | 状态 |
+|---|------|------|------|------|
+| 1 | **01-tilelink-spec.org** | TL-C 完整规范 + TL-UH 实现矩阵 | ~1400 | ✅ 合并 01+02 |
+| 2 | **README.org** | 文档索引 + 决策记录 | ~300 | ✅ 完成 |
+
+### ⏳ 待完成（4 份）
+
+| # | 文档 | 内容 | 行数 | 合并来源 |
+|---|------|------|------|---------|
+| 3 | **02-tilelink-implementation.org** | TL-UH 详细设计 + 状态机 + Chisel 实现 | ~1500 | A+B+D |
+| 4 | **03-core-adaptation.org** | Frontend + LSU 改造设计 | ~900 | E+F |
+| 5 | **04-tilelink-axi4-bridge.org** | TL→AXI4 桥（UH+C） | ~1000 | H+I |
+| 6 | **05-clint-integration.org** | CLINT + TestHarness 改造 | ~1000 | G+J |
+
+**总计**：6 份，~6100 行（vs 原 15 份，~7500 行）
+
+---
+
+* 详细内容规划
+
+## 文档 1：01-tilelink-spec.org ✅
+
+**状态**：已完成，需合并
+
+**内容**：
+```
+第 1 章：TL-C 完整接口定义
+  ├─ Channel A/D/E 定义
+  ├─ 所有操作码（Get、Put、Arithmetic、Logical、Acquire 等）
+  ├─ 字段定义和约束
+  └─ 协议规则
+
+第 2 章：TL-UH 实现矩阵
+  ├─ 阶段 2 实现范围（✓ vs ⊗ vs →）
+  ├─ 每个操作的实现状态
+  └─ 升级路径（阶段 2 → 6）
+
+第 3 章：参数化设计
+  ├─ TileLinkParams 定义
+  ├─ dataBits：64 (阶段 2) / 128 (阶段 6)
+  ├─ idBits：4
+  └─ 自动推导规则
+```
+
+**操作**：合并现有的 01 和 02
+
+---
+
+## 文档 2：README.org ✅
+
+**状态**：已完成
+
+**内容**：
+- 文档索引
+- 快速导航
+- 设计决策记录
+- 实施进度
+
+**操作**：保持现状
+
+---
+
+## 文档 3：02-tilelink-implementation.org ⏳
+
+**内容**：
+```
+第 1 章：TL-UH 操作详解
+  ├─ Get、PutFullData、PutPartial 详细说明
+  ├─ Arithmetic、Logical 详细说明
+  ├─ 时序规则和约束
+  └─ 边界条件和错误处理
+
+第 2 章：状态机设计
+  ├─ Manager 状态机（MyCoreTop）
+  ├─ Slave 状态机（Memory/CLINT）
+  ├─ ��序响应处理
+  └─ 时序图示例
+
+第 3 章：Chisel 实现
+  ├─ 参数化 Bundle 定义
+  │   ├─ TileLinkA
+  │   ├─ TileLinkD
+  │   └─ TileLinkC 完整接口
+  ├─ 操作码枚举
+  │   ├─ TLOpcode object
+  │   └─ 安全检查
+  └─ 辅助函数
+      ├─ 对齐验证
+      ├─ mask 编码
+      └─ 参数检查
+
+第 4 章：验证策略
+  ├─ 单元测试设计
+  ├─ 协议检查器
+  └─ 性能测量
+```
+
+**行数**：~1500 行
+**合并来源**：A（操作详解）+ B（状态机）+ D（Chisel 实现）
+
+---
+
+## 文档 4：03-core-adaptation.org ⏳
+
+**内容**：
+```
+第 1 章：概述
+  ├─ SimpleMemIO → TileLink 转换策略
+  ├─ 改造范围
+  └─ 时序影响
+
+第 2 章：Frontend 改造
+  ├─ 现状分析（SimpleMemIO）
+  ├─ TileLink 适配设计
+  │   ├─ 请求生成
+  │   ├─ 响应处理
+  │   └─ source ID 管理
+  ├─ 关键设计点
+  │   ├─ 非对齐指令处理
+  │   ├─ 多周期延迟
+  │   └─ 重定向处理
+  └─ 验证计划
+
+第 3 章：LSU 改造
+  ├─ 现状分析（Load/Store 接口）
+  ├─ TileLink 适配设计
+  │   ├─ Load 乱序处理
+  │   ├─ Store 确认机制
+  │   ├─ 原子操作映射
+  │   └─ source ID 分配
+  ├─ 关键设计点
+  │   ├─ Load 结果重排队
+  │   ├─ Store 缓冲管理
+  │   ├─ 访存序约束
+  │   └─ 异常处理
+  └─ 验证计划
+
+第 4 章：集成验证
+  ├─ Frontend + LSU 协同
+  ├─ 死锁避免
+  └─ 性能测试
+```
+
+**行数**：~900 行
+**合并来源**：E（Frontend）+ F（LSU）
+
+---
+
+## 文档 5：04-tilelink-axi4-bridge.org ⏳
+
+**内容**：
+```
+第 1 章：协议对比
+  ├─ TileLink 通道（A、D、E）
+  ├─ AXI4 通道（AR、AW、R、W、B）
+  └─ 映射关系
+
+第 2 章：TL-UH → AXI4 桥（阶段 2）
+  ├─ Get → AXI4 读转换
+  ├─ Put → AXI4 写转换
+  ├─ Arithmetic/Logical → 原子操作
+  ├─ 乱序处理设计
+  │   ├─ ID 映射表
+  │   ├─ 请求队列
+  │   └─ 响应匹配
+  ├─ 背压处理
+  └─ 数据宽度转换（64 ↔ 128）
+
+第 3 章：TL-C → AXI4 桥（阶段 6 升级）
+  ├─ Acquire → AXI-ACE 转换
+  ├─ Release → 释放信号
+  ├─ Probe → Snoop 请求
+  ├─ Grant → 一致性响应
+  ├─ 权限管理（grow/shrink）
+  └─ 升级策略（增量设计）
+
+第 4 章：验证
+  ├─ 协议合规测试
+  ├─ 乱序测试
+  ├─ 性能测试
+  └─ 一致性测试（阶段 6）
+```
+
+**行数**：~1000 行
+**合并来源**：H（UH 桥）+ I（C 桥）
+
+---
+
+## 文档 6：05-clint-integration.org ⏳
+
+**内容**：
+```
+第 1 章：CLINT 设计
+  ├─ 功能概述
+  ├─ 寄存器定义
+  │   ├─ msip（软件中断）
+  │   ├─ mtimecmp（定时器比较）
+  │   └─ mtime（时间计数）
+  ├─ 中断逻辑
+  │   ├─ 定时器中断生成
+  │   ├─ 软件中断生成
+  │   └─ 多核 IPI（阶段 6）
+  ├─ TileLink 接口
+  │   ├─ MMIO 读写
+  │   ├─ 地址解码
+  │   └─ 访问控制
+  └─ CSR 接口
+      ├─ mip/mie 连接
+      └─ 中断信号
+
+第 2 章：TestHarness 改造
+  ├─ 现状分析
+  ├─ TileLinkMemory 实现
+  │   ├─ 内存模型
+  │   ├─ 读写逻辑
+  │   └─ 延迟模拟
+  ├─ CLINT 集成
+  ├─ 后门加载
+  │   ├─ 程序加载接口
+  │   └─ BRAM 初始化
+  └─ 仿真配置
+      ├─ VCS/Verilator 兼容
+      └─ 波形生成
+
+第 3 章：系统集成
+  ├─ MyCoreTop + CLINT + Memory
+  ├─ 地址映射
+  │   ├─ BRAM：0x80000000 - 0x80100000
+  │   └─ CLINT：0x02000000 - 0x0200BFFF
+  ├─ 中断连接
+  └─ 总线仲裁
+
+第 4 章：验证
+  ├─ CLINT 单元测试
+  ├─ 中断测试
+  ├─ 集成测试（rv64ui-p）
+  └─ 性能测试
+```
+
+**行数**：~1000 行
+**合并来源**：G（TestHarness）+ J（CLINT）
+
+---
+
+* 对比分析
+
+## 原方案 vs 精简方案
+
+| 指标 | 原方案 | 精简方案 | 改进 |
+|------|--------|---------|------|
+| 文档数量 | 15 份 | 6 份 | -60% |
+| 总行数 | ~7500 | ~6100 | -19% |
+| 平均文档大小 | ~500 | ~1000 | +100% |
+| 查找难度 | 高（过度拆分） | 低（主题集中） | ✓ |
+| 维护成本 | 高 | 低 | ✓ |
+
+## 优势
+
+✅ **主题集中**：
+- 每份文档覆盖一个完整主题
+- 减少跨文档查找
+
+✅ **易于维护**：
+- 6 份文档容易追踪
+- 减少重复内容
+
+✅ **逻辑清晰**：
+- 规范 → 实现 → 适配 → 桥 → 集成
+- 线性阅读路径
+
+✅ **大小适中**：
+- 单份 1000 行左右
+- 既不过小也不过大
+
+---
+
+* 实施计划
+
+## 立即行动
+
+### 第 1 步：合并现有文档（10 分钟）
+
+```
+合并：
+  01-tilelink-c-complete-spec.org
+  02-tilelink-uh-implementation-matrix.org
+  data-width-analysis.org
+
+→ 新文件：01-tilelink-spec.org
+```
+
+### 第 2 步：创建 4 份新文档
+
+**顺序**：
+1. 02-tilelink-implementation.org（2-3 小时）
+2. 03-core-adaptation.org（2-3 小时）
+3. 04-tilelink-axi4-bridge.org（2-3 小时）
+4. 05-clint-integration.org（2-3 小时）
+
+**总时间**：8-12 小时（vs 原计划 10-16 天）
+
+### 第 3 步：清理历史文档
+
+```
+归档到 docs/tilelink/archive/：
+  - 所有完成报告（2.1b-1-*.org）
+  - 旧的设计文档（stage2-*.org）
+  - 参考实现（tilelink-reference-impl.scala）
+```
+
+---
+
+* 最终文档结构
+
+```
+docs/tilelink/
+├── README.org                       （索引 + 决策）
+├── 01-tilelink-spec.org             （TL-C 规范 + UH 矩阵）✅
+├── 02-tilelink-implementation.org   （TL-UH 实现 + Chisel）
+├── 03-core-adaptation.org           （Frontend + LSU）
+├── 04-tilelink-axi4-bridge.org      （TL→AXI4 桥）
+├── 05-clint-integration.org         （CLINT + TestHarness）
+└── archive/                         （历史文档）
+    ├── 2.1b-1-completion-report.org
+    ├── 2.1b-1-audit-completion.org
+    ├── stage2-*.org
+    └── ...
+```
+
+**简洁、清晰、易维护！**
+
+---
+
+* 下一步
+
+**你的决定**：
+- [ ] 同意精简方案（6 份核心文档）
+- [ ] 立即开始合并和创建
+
+**我会**：
+1. 合并现有文档为 `01-tilelink-spec.org`
+2. 依次创建 4 份新文档
+3. 归档历史文档
+
+---
+

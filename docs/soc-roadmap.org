@@ -1,6 +1,6 @@
 #+TITLE: SoC / 双核 / Linux 路线图
 #+DATE: 2026-11-19
-#+LAST-UPDATE: 2026-11-20
+#+LAST-UPDATE: 2026-11-22
 #+STARTUP: overview
 
 * 目标与状态
@@ -13,7 +13,7 @@
 | 0    | *已完成*   | 47/53 rv64ui-p | A 类(字右移)4+、C 类(fence.i)1、simple 等 42 个通过 |
 |      |            |                | 6 个 B 类失败(访存顺序)按计划留阶段 4 修复          |
 | 1    | *已完成*   | 异常框架完成   | ebreak/illegal/取指未对齐 + mtval 填充              |
-| 2    | 待开始     | -              | SoC 最小化:BRAM+UART+CLINT                          |
+| 2    | *核内部分完成(2026-12-01)* | 总线集成 | TileLink + CLINT + 核内中断已完成;TileLink2AXI4 桥由用户另行实现与测试;dmem 背压并入阶段 4 |
 | 3-7+ | 规划中     | -              | -                                                   |
 
 * 已确认的决定
@@ -26,27 +26,56 @@
 | 软件目标       | 双核裸机是完整里程碑;Linux 保持可选                                                          |
 | cache 时机     | 最小 SoC 之后、双核之前                                                                      |
 
+* 已更新的决定(2026-11-22)
+- *TileLink 的实现方式*:
+  1. 优先验证 rocket-chip (edu.berkeley.cs::rocket-chip:1.6.0) 在当前环境下的兼容性
+  2. 如果兼容:使用 rocket-chip 的 tilelink 包
+  3. 如果不兼容:自实现 TileLink 核心子集(完整定义,易扩展,不截断字段)
+- *TileLink2AXI4 桥*:必做项,保证扩展性
+  - 目的:对接 AXI4 DDR 控制器、Zynq PS、各类 AXI 外设
+  - 时机:与 TileLink 集成同步进行
+  - 设计目标:支持乱序、可配置数据位宽、完整的协议转换
+- *阶段 2 FPGA 部署*:暂时跳过(开发板未携带),先完成仿真验证
+
 * 暂缓的决定
-- *TileLink 的实现方式*(用 rocket-chip 的 =tilelink= 包,还是自写子集):搁置,*等现有 debug 工作结束后再定*。
-  - 倾向:自写子集(不绑定 rocket-chip 的 Chisel/Scala 版本)。
-  - 未验证:rocket-chip 能否在当前 Mill + Chisel 7.16 + Scala 2.13.18 下编译。定之前需要先验证。
 - LSU 的详细设计(转发、违例重放、MSHR、LR/SC 等):等阶段 4 具体开展时再展开。下面"LSU 重做的设计范围"只是备忘。
 
 * 阶段划分
 | 阶段 | 内容                                                                                 | 产出                    | 状态          |
 |------+--------------------------------------------------------------------------------------+-------------------------+---------------|
 | 0    | 修 A(字右移)、C(fence.i);冻结 rv64ui-p 基线。B 暂不修复,留阶段 4                    | 核正确,有回归基线       | *✓ 已完成*    |
-| 1    | 精确异常与中断:修 =flush_pipeline=、通用 trap 端口(mcause/mepc/mtval)、rv64mi       | 异常正确                | 待开始        |
-| 2    | 最小 SoC:BRAM + UART + CLINT(mtime/IPI),单核裸机,轮询加定时器中断;上板              | 有 IPC 与资源/时序数据  | 待开始        |
+| 1    | 精确异常与中断:修 =flush_pipeline=、通用 trap 端口(mcause/mepc/mtval)、rv64mi       | 异常正确                | *✓ 已完成*    |
+| 2    | TileLink 集成 + TileLink2AXI4 桥 + CLINT                                             | 真实总线基础设施        | *核内部分完成,AXI 桥独立附属* |
 | 3    | M、A 扩展,Zifencei                                                                   | rv64um/ua 通过          | 待开始        |
-| 4    | LSU 重做 + I/D cache,接口改 TL-C                                                     | 能跑 DDR 上的大程序前提 | 待开始        |
+| 4    | LSU 重做 + I/D cache,接口改 TL-C;UART(只写 TX 起步,走 Router 第三端口)                                                     | 能跑 DDR 上的大程序前提 | 待开始        |
 | 5    | Broadcast Hub + AXI 桥接 Zynq PS DDR                                                 | DDR 可用                | 待开始        |
 | 6    | 双核:第二个核的 TL 主口、IPI、mhartid                                                | 双核裸机                | 待开始        |
 | 7+   | S 态、Sv39 MMU、PLIC、OpenSBI、设备树、Linux                                         | 可选                    | 待开始        |
 顺序约束:1 必须在 7 之前;1 最好在 3、4 之前。2 到 4 的顺序可以按板上数据调整。
-阶段 2 的接口:是否直接用 TL-UL 取决于上面"暂缓的决定"。在它定下之前,阶段 2 沿用 =SimpleMemIO=。
+阶段 2 的接口:经 2026-11-22 决策,直接引入完整 TileLink(rocket-chip 或自实现),不再沿用 =SimpleMemIO=。
 
-** 阶段 0 完成记录(2026-11-20)
+** 阶段 2 进行中记录(2026-11-22)
+- *最终决策*: ❌ 不使用 rocket-chip/diplomacy（版本冲突），✅ 自实现 TileLink 核心子集
+- *文档完成*: 阶段 2 全套设计文档已交付（见下表）
+- *产出清单*:
+  - ✓ `tilelink-spec-complete.org`：完整 TileLink-UL 规范
+  - ✓ `tilelink2axi4-bridge-design.org`：协议桥设计
+  - ✓ `clint-design.org`：中断控制器设计
+  - ✓ `stage2-integration-guide.org`：整体集成指南
+  - ✓ `stage2-tilelink-detailed-plan.org`：分步实施计划
+- *下一步*: 准备进入代码实现阶段（12-18 工作日）
+
+** 阶段 2 完成声明(2026-12-01)
+- 宣布:阶段 2 核内部分通过。依据:TileLink(Manager/Slave/Router)、CLINT、Frontend 取指改 TileLink、dmem 临时适配器、核内中断通路均已完成并有测试(IrqSpec 32、IrqExactSpec 48、IrqBurstSpec 16、IrqPrioSpec 8、IrqMispSpec 40、CsrRegSpec 1、ExcRollbackSpec 32、ExcLeakSpec 16、TileLinkSpec 6、ClintSpec 5、RouterSpec 3、RouterBackpressureSpec 1);rv64ui-p 47/53、rv64mi 11/17 保持基线。随机背压期间发现并修复四处问题(三处 ROB、一处 Router D 通道)。
+- 豁免项(延后,不算通过):(1) TileLink2AXI4 桥及端到端验证,由用户另行完成,路线图原列为阶段 2 必做项;(2) dmem 背压测试,并入阶段 4 LSU 重做之后;(3) 没有证据的路径:Frontend reqq 拒收期间发生 redirect(已验证:临时探针 [REQQ-HELD-REDIR] 在 IMEM_STALL 4/8/12 下分别命中 379/260、572/434、1099/1320 次(快速组/rv64ui-p),回归全部在基线,探针已删除;只说明路径被走到且通过)、触发拍同拍到达的误预测与中断(只是读代码结论)、Router 改动后 IMEM_STALL 4/8/12 核层面回归(已完成:ExcRollbackSpec 32/32、IrqSpec 32/32、IrqExactSpec 48/48、IrqBurstSpec 16/16、IrqMispSpec 40/40、rv64ui-p 47/53,均在基线)、背压只扫 4/8/12 且 inflight 只测默认值 4;(4) 已知遗留:ma_fetch 根因未确认、适配器 load 丢失、denied 断言降级为警告、imem denied 响应未转异常。
+- 下一阶段:阶段 3(M、A 扩展与 Zifencei)或先做阶段 4 LSU 重做,顺序可调,由用户决定。
+
+** 阶段 2 代码实现进度(2026-11-25)
+- 已完成:TileLink 自实现(Manager/Slave/Router)、CLINT、Frontend 取指改 TileLink、dmem 临时适配器 SimpleMemToTileLink、SimSoc 拓扑(CLINT + 内存 + 未映射地址 denied)、核内中断通路(mie/mip、ROB 提交点接受中断)、Frontend 的 req.valid 与 req.ready 拆分(2026-11-28,前置深度 1 的 flow Queue reqq;请求被拒收期间发生 redirect 的路径已在 imem 随机背压下走到并通过,见阶段 2 完成声明)。IrqSpec 32/32,rv64ui-p 47/53、rv64mi 11/17 保持基线。
+- 未完成:TileLink2AXI4 桥(用户另行完善);中断测试缺口(队头为 store、mepc 精确值、与分支误预测由 IrqExactSpec 48/48 覆盖,连续多次中断由 IrqBurstSpec 16/16 覆盖,缺口已关闭;触发拍同拍误预测仍只是读代码结论);Router 背压测试(RouterBackpressureSpec 已完成:发现并修复 D 通道 RRArbiter 不锁定选择、响应未被接收时会被换掉的问题,改为带锁合并;没有同拍响应的定向用例,只靠随机流量碰到);SimSoc 随机延迟验证(imem 已完成:IMEM_STALL 4/8/12 下 ExcRollbackSpec 与 rv64ui-p 在基线,过程中修复三处 ROB 问题:回滚最后一拍丢失误预测、重走回滚不幂等、同步异常触发拍未堵 dispatch;dmem 背压未做,适配器 load 丢失问题预期先暴露)。
+- 决定(2026-11-25):UART 移到阶段 4,与 LSU 重做一起做。原因:需要 MMIO load 只在 ROB 头发射的机制;临时适配器只允许一个请求在途,不适合挂有状态外设。阶段 2 的最小 SoC 范围 = TileLink + CLINT + AXI 桥。UART 起步方案:只写 TX 寄存器,走 Router 第三端口,在 SimSoc 里打印;RX 和中断以后再说。
+
+
 - *基线*: 47/53 rv64ui-p 通过。
   - A 类(字右移):srliw、srlw、sraiw、sraw 通过。
   - C 类(fence.i):rv64ui-p-fence_i 通过。

@@ -1,0 +1,501 @@
+#+TITLE: TileLink-UH 实现矩阵
+#+DATE: 2026-11-22
+#+STARTUP: overview
+
+* 概述
+
+本文档定义了 MyCPU 项目中 TileLink-C 接口的实现矩阵。
+
+** 标注说明
+
+| 符号 | 含义 | 说明 |
+|------|------|------|
+| ✓ | 阶段 2 实现 | 完整功能实现 |
+| ⊗ | 阶段 2 不实现 | 返回 denied 或忽略 |
+| → | 阶段 6 实现 | 预留扩展点 |
+| ⚠️ | 限制实现 | 部分功能实现 |
+
+---
+
+* Channel A 操作码实现矩阵
+
+## 完整矩阵
+
+| 操作 | 码值 | 阶段 2 | 阶段 6 | 说明 |
+|------|------|--------|--------|------|
+| **UH 层操作** | | | | |
+| Get | 4 | ✓ | ✓ | 读请求，返回 AccessAckData |
+| PutFullData | 0 | ✓ | ✓ | 完整数据写，返回 AccessAck |
+| PutPartial | 1 | ✓ | ✓ | 部分数据写，返回 AccessAck |
+| Arithmetic | 2 | ✓ | ✓ | 原子算术操作，返回 AccessAckData |
+| Logical | 3 | ✓ | ✓ | 原子逻辑操作，返回 AccessAckData |
+| Intent | 5 | ⊗ → | ✓ | 预取提示，返回 HintAck |
+| **TL-C 层操作** | | | | |
+| AcquireBlock | 6 | ⊗ → | ✓ | 块 acquire，返回 Grant/GrantData |
+| AcquirePerm | 7 | ⊗ → | ✓ | 权限 acquire，返回 Grant |
+
+## 详细说明
+
+### Get（读请求）
+
+**状态**：✓ 阶段 2 完整实现
+
+**功能**：
+- 从指定地址读取数据
+- 支持 1B、2B、4B、8B 大小
+- 返回 AccessAckData
+
+**参数**：
+```
+opcode  = 4
+param   = 0（无参数）
+size    = log2(字节数)
+address = 目标地址（必须对齐）
+mask    = 全 1（未使用）
+data    = 无关
+```
+
+**响应**：
+```
+opcode  = AccessAckData (1)
+data    = 读取的数据
+denied  = 0（成功）
+```
+
+**测试用例**：
+- 读 1 字节、2 字节、4 字节、8 字节
+- 对齐和非对齐地址（非对齐应报错）
+- 跨缓存行边界
+
+---
+
+### PutFullData（完整数据写）
+
+**状态**：✓ 阶段 2 完整实现
+
+**功能**：
+- 向指定地址写入数据
+- 支持 1B、2B、4B、8B 大小
+- 返回 AccessAck
+
+**参数**：
+```
+opcode  = 0
+param   = 0
+size    = log2(字节数)
+address = 目标地址（必须对齐）
+mask    = 全 1（所有字节有效）
+data    = 写入的数据
+```
+
+**响应**：
+```
+opcode  = AccessAck (0)
+denied  = 0（成功）
+```
+
+**测试用例**：
+- 写 1 字节、2 字节、4 字节、8 字节
+- 对齐地址
+- 读回验证
+
+---
+
+### PutPartial（部分数据写）
+
+**状态**：✓ 阶段 2 完整实现
+
+**功能**：
+- 向指定地址写入部分数据
+- mask 指定哪些字节有效
+- 返回 AccessAck
+
+**参数**：
+```
+opcode  = 1
+param   = 0
+size    = log2(最大字节数)
+address = 目标地址
+mask    = 字节掩码（mask[i]=1 表示第 i 字节有效）
+data    = 写入的数据
+```
+
+**响应**：
+```
+opcode  = AccessAck (0)
+denied  = 0（成功）
+```
+
+**测试用例**：
+- 写低 2 字节（mask = 0x03）
+- 写高 2 字节（mask = 0xC0）
+- 写不连续字节（mask = 0x55）
+
+---
+
+### Arithmetic（原子算术操作）
+
+**状态**：✓ 阶段 2 完整实现
+
+**功能**：
+- 原子地读-修改-写
+- 支持 ADD、MIN、MINU、MAX、MAXU
+- 返回旧值
+
+**参数**：
+```
+opcode  = 2
+param   = 算术操作类型（见下表）
+size    = log2(字节数)
+address = 目标地址（必须对齐）
+mask    = 全 1
+data    = 操作数
+```
+
+**param 编码**：
+
+| param | 操作 | 说明 |
+|-------|------|------|
+| 0 | ADD | mem[addr] + data |
+| 1 | MIN | min(mem[addr], data) 有符号 |
+| 2 | MINU | min(mem[addr], data) 无符号 |
+| 3 | MAX | max(mem[addr], data) 有符号 |
+| 4 | MAXU | max(mem[addr], data) 无符号 |
+
+**响应**：
+```
+opcode  = AccessAckData (1)
+data    = 旧值（操作前的值）
+denied  = 0
+```
+
+**测试用例**：
+- ADD：原子加法
+- MIN/MAX：有符号比较
+- MINU/MAXU：无符号比较
+- 多线程竞争（阶段 6）
+
+---
+
+### Logical（原子逻辑操作）
+
+**状态**：✓ 阶段 2 完整实现
+
+**功能**：
+- 原子地读-修改-写
+- 支持 XOR、OR、AND、SWAP
+- 返回旧值
+
+**参数**：
+```
+opcode  = 3
+param   = 逻辑操作类型（见下表）
+size    = log2(字节数)
+address = 目标地址（必须对齐）
+mask    = 全 1
+data    = 操作数
+```
+
+**param 编码**：
+
+| param | 操作 | 说明 |
+|-------|------|------|
+| 0 | XOR | mem[addr] ^ data |
+| 1 | OR | mem[addr] \| data |
+| 2 | AND | mem[addr] & data |
+| 3 | SWAP | 交换 mem[addr] 和 data |
+
+**响应**：
+```
+opcode  = AccessAckData (1)
+data    = 旧值（操作前的值）
+denied  = 0
+```
+
+**测试用例**：
+- XOR：位翻转
+- OR/AND：位掩码
+- SWAP：原子交换
+- LR/SC 模拟（阶段 6）
+
+---
+
+### Intent（预取提示）
+
+**状态**：⊗ 阶段 2 不实现 → 阶段 6 实现
+
+**功能**：
+- 预取提示，提前加载数据
+- 不保证完成
+- 阶段 2 返回 denied
+
+**阶段 2 处理**：
+```scala
+when(io.tl_a.bits.opcode === TLOpcode.Intent) {
+  io.tl_d.bits.opcode := TLOpcode.HintAck
+  io.tl_d.bits.denied := 1.B  // ← 不支持
+}
+```
+
+**阶段 6 实现**：
+- 预取到 L1 Cache
+- HintAck 立即返回（不等待完成）
+
+---
+
+### AcquireBlock（块 acquire）
+
+**状态**：⊗ 阶段 2 不实现 → 阶段 6 实现
+
+**功能**：
+- 获取一个缓存块的权限
+- 用于一致性协议
+- 阶段 2 返回 denied
+
+**阶段 2 处理**：
+```scala
+when(io.tl_a.bits.opcode === TLOpcode.AcquireBlock) {
+  io.tl_d.bits.opcode := TLOpcode.AccessAck
+  io.tl_d.bits.denied := 1.B  // ← 不支持
+}
+```
+
+**阶段 6 实现**：
+- 一致性状态机
+- Probe 其他核心
+- 返回 Grant/GrantData
+
+---
+
+### AcquirePerm（权限 acquire）
+
+**状态**：⊗ 阶段 2 不实现 → 阶段 6 实现
+
+**功能**：
+- 只获取权限，不获取数据
+- 用于写独占
+- 阶段 2 返回 denied
+
+**阶段 2 处理**：
+```scala
+when(io.tl_a.bits.opcode === TLOpcode.AcquirePerm) {
+  io.tl_d.bits.opcode := TLOpcode.AccessAck
+  io.tl_d.bits.denied := 1.B  // ← 不支持
+}
+```
+
+**阶段 6 实现**：
+- 一致性状态机
+- 返回 Grant（无数据）
+
+---
+
+* Channel D 操作码实现矩阵
+
+## 完整矩阵
+
+| 操作 | 码值 | 阶段 2 | 阶段 6 | 说明 |
+|------|------|--------|--------|------|
+| **UH 层操作** | | | | |
+| AccessAck | 0 | ✓ | ✓ | 写完成确认 |
+| AccessAckData | 1 | ✓ | ✓ | 读完成+数据 |
+| HintAck | 2 | ⊗ → | ✓ | 预取确认 |
+| **TL-C 层操作** | | | | |
+| Grant | 4 | ⊗ → | ✓ | 一致性 grant |
+| GrantData | 5 | ⊗ → | ✓ | Grant+数据 |
+| ReleaseAck | 6 | ⊗ → | ✓ | Release 确认 |
+| ProbeAck | ? | ⊗ → | ✓ | Probe 应答 |
+| ProbeAckData | ? | ⊗ → | ✓ | Probe 应答+数据 |
+
+---
+
+* 字段实现矩阵
+
+## Channel A 字段
+
+| 字段 | 阶段 2 | 阶段 6 | 说明 |
+|------|--------|--------|------|
+| opcode | ✓ | ✓ | 操作码 |
+| param | ✓ | ✓ | 参数（部分用于原子操作） |
+| size | ✓ | ✓ | 数据大小 |
+| source | ✓ | ✓ | 请求 ID |
+| address | ✓ | ✓ | 物理地址 |
+| mask | ✓ | ✓ | 字节掩码 |
+| data | ✓ | ✓ | 写数据 |
+| corrupt | ✓ | ✓ | 数据损坏标志 |
+| grow | ⊗ | → | 权限增长（忽略） |
+| shrink | ⊗ | → | 权限缩减（忽略） |
+| prune | ⊗ | → | 修剪提示（忽略） |
+
+## Channel D 字段
+
+| 字段 | 阶段 2 | 阶段 6 | 说明 |
+|------|--------|--------|------|
+| opcode | ✓ | ✓ | 响应码 |
+| param | ✓ | ✓ | 响应参数 |
+| size | ✓ | ✓ | 返回数据大小 |
+| source | ✓ | ✓ | 对应请求 ID |
+| sink | ✓ | ✓ | 返回 ID |
+| denied | ✓ | ✓ | 访问是否被拒绝 |
+| data | ✓ | ✓ | 返回数据 |
+| corrupt | ✓ | ✓ | 数据损坏标志 |
+
+---
+
+* 协议规则实现矩阵
+
+## 已实现规则
+
+| 规则 | 阶段 2 | 说明 |
+|------|--------|------|
+| Ready-Valid 握手 | ✓ | 标准握手协议 |
+| 请求-响应对应 | ✓ | 通过 source ID 匹配 |
+| 乱序响应 | ✓ | 支持 D 通道乱序返回 |
+| 背压处理 | ✓ | 通道独立背压 |
+| 地址对齐检查 | ✓ | size=k 要求 addr[k-1:0]=0 |
+| mask 编码 | ✓ | 字节级掩码 |
+
+## 未实现规则
+
+| 规则 | 阶段 2 | 说明 |
+|------|--------|------|
+| 一致性协议 | ⊗ → | Probe、Grant、Release |
+| 权限管理 | ⊗ → | grow、shrink、权限转移 |
+| 缓存块管理 | ⊗ → | 块大小、块对齐 |
+| Channel E 确认 | ⊗ → | Grant 确认（阶段 6 实现） |
+
+---
+
+* 测试覆盖矩阵
+
+## 单元测试
+
+| 测试用例 | 阶段 2 | 说明 |
+|---------|--------|------|
+| Get（1B/2B/4B/8B） | ✓ | 各种大小的读 |
+| PutFullData | ✓ | 完整写 |
+| PutPartial | ✓ | 部分写（mask） |
+| Arithmetic（所有 param） | ✓ | ADD/MIN/MAX 等 |
+| Logical（所有 param） | ✓ | XOR/OR/AND/SWAP |
+| 乱序响应 | ✓ | 多个请求，乱序返回 |
+| 背压测试 | ✓ | a_ready/d_ready 随机 |
+| denied 返回 | ✓ | 不支持操作返回 denied |
+
+## 集成测试
+
+| 测试用例 | 阶段 2 | 说明 |
+|---------|--------|------|
+| Frontend 取指 | ✓ | Get 操作 |
+| LSU 读写 | ✓ | Get/Put 操作 |
+| LSU 原子操作 | ✓ | Arithmetic/Logical |
+| CLINT 读写 | ✓ | MMIO |
+| TileLink2AXI4 桥 | ✓ | 协议转换 |
+
+## 系统测试
+
+| 测试用例 | 阶段 2 | 说明 |
+|---------|--------|------|
+| rv64ui-p 47/53 | ✓ | riscv-tests 基线 |
+| rv64mi 部分 | ✓ | M-mode 测试 |
+| 性能测试 | ✓ | IPC、延迟 |
+
+---
+
+* 实现优先级
+
+## P0（必须实现）
+
+1. ✓ Get
+2. ✓ PutFullData
+3. ✓ PutPartial
+4. ✓ AccessAck
+5. ✓ AccessAckData
+6. ✓ 握手逻辑
+7. ✓ 乱序响应
+
+## P1（应该实现）
+
+1. ✓ Arithmetic（所有 param）
+2. ✓ Logical（所有 param）
+3. ✓ denied 返回（不支持操作）
+
+## P2（可选实现）
+
+1. ⊗ Intent（阶段 6）
+2. ⊗ HintAck（阶段 6）
+
+## P3（阶段 6 实现）
+
+1. → AcquireBlock
+2. → AcquirePerm
+3. → Grant/GrantData
+4. → Release/ReleaseAck
+5. → Probe/ProbeAck
+6. → Channel E
+7. → 权限管理（grow/shrink）
+
+---
+
+* 升级检查清单
+
+## 从阶段 2 → 阶段 6
+
+**接口层**：
+- [ ] 无需改动（TL-C 接口已完整）
+
+**实现层**：
+- [ ] 添加 Acquire 操作处理
+- [ ] 添加 Release 操作处理
+- [ ] 添加 Probe 操作处理
+- [ ] 添加 Grant 响应生成
+- [ ] 实现 Channel E 确认
+- [ ] 实现权限管理（grow/shrink）
+- [ ] 实现一致性状态机
+
+**测试层**：
+- [ ] 多核一致性测试
+- [ ] 权限转移测试
+- [ ] Probe 处理测试
+
+---
+
+* 总结
+
+## 阶段 2 实现范围
+
+**完整实现**（5 个操作）：
+- Get
+- PutFullData
+- PutPartial
+- Arithmetic
+- Logical
+
+**不实现**（3 个操作）：
+- Intent（返回 denied）
+- AcquireBlock（返回 denied）
+- AcquirePerm（返回 denied）
+
+**忽略字段**：
+- grow、shrink、prune
+
+## 阶段 6 扩展范围
+
+**新增操作**（3 个）：
+- Intent（预取）
+- AcquireBlock（一致性）
+- AcquirePerm（一致性）
+
+**新增响应**（5 个）：
+- Grant
+- GrantData
+- ReleaseAck
+- ProbeAck
+- ProbeAckData
+
+**新增功能**：
+- 权限管理
+- 一致性协议
+- Channel E
+
+---
+

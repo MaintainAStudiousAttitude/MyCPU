@@ -1,0 +1,661 @@
+#+TITLE: TileLink-UH 实现设计
+#+DATE: 2026-11-22
+#+STARTUP: overview
+
+* 概述
+
+本文档详细说明 TileLink-UH 的实现设计，包括：
+- TL-UH 操作详解（Get、Put、Arithmetic、Logical）
+- Manager/Slave 状态机设计
+- Chisel 实现框架
+- 验证策略
+
+---
+
+* 第 1 章：TL-UH 操作详解
+
+## 1.1 Get（读操作）
+
+### 功能描述
+
+从指定地址读取数据，返回读取的值。
+
+### 时序规则
+
+```
+时钟周期：    0        1        2        3
+              ──────────────────────────────
+Channel A
+  valid       ────┐                 ┌────
+  opcode      Get │                 │
+  address     0x80000000            │
+              ────┘                 └────
+
+Channel D
+  valid                  ──────┐          ┌
+  opcode                 Data  │          │
+  data                   0xDEADBEEF       │
+              ──────────────────┘          └
+```
+
+**时序说明**：
+- T0：Manager 发送 Get 请求
+- T1-2：Slave 处理（1-2 周期延迟）
+- T3：Slave 返回 AccessAckData
+
+### 参数约束
+
+```scala
+// 必须字段
+opcode  = TLOpcodeA.Get (4)
+param   = 0.U
+size    = log2(字节数)  // 0=1B, 1=2B, 2=4B, 3=8B
+address = 对齐地址     // address[size-1:0] = 0
+source  = 请求 ID      // 0 - 15
+
+// 无关字段
+mask    = 任意（建议全 1）
+data    = 任意
+corrupt = false.B
+```
+
+### 响应约束
+
+```scala
+// Channel D
+opcode  = TLOpcodeD.AccessAckData (1)
+source  = 对应 Channel A 的 source
+size    = 对应 Channel A 的 size
+data    = 读取的数据（低 2^size 字节有效）
+denied  = false.B（成功）
+corrupt = false.B
+```
+
+### 边界条件
+
+**地址对齐检查**：
+```scala
+def isAligned(addr: UInt, size: UInt): Bool = {
+  val mask = (1.U << size) - 1.U
+  (addr & mask) === 0.U
+}
+
+// 使用（运行时判断，不能用 require）：非对齐访问返回 denied
+val aligned = TileLinkHelper.isAligned(a.address, a.size)
+val goMem   = (isGet || isPut) && aligned   // 否则 denied=1，不访问后端
+```
+
+**越界检查**：
+当前 =TileLinkSlave= 不做地址范围检查，地址范围由后端存储或 SoC 地址译码决定（见 05 文档）。后续在译码层对无效地址返回 =denied=1=。
+
+---
+
+## 1.2 PutFullData（完整写操作）
+
+### 功能描述
+
+向指定地址写入数据，mask 全为 1。
+
+### 时序规则
+
+```
+时钟周期：    0        1        2
+              ─────────────────────
+Channel A
+  valid       ────┐          ┌────
+  opcode      Put │          │
+  address     0x80000000     │
+  data        0xDEADBEEF     │
+  mask        0xFF           │
+              ────┘          └────
+
+Channel D
+  valid                  ──┐     ┌
+  opcode                Ack│     │
+              ─────────────┘     └
+```
+
+### 参数约束
+
+```scala
+// 必须字段
+opcode  = TLOpcodeA.PutFullData (0)
+param   = 0.U
+size    = log2(字节数)
+address = 对齐地址
+source  = 请求 ID
+mask    = 全 1（例：8 字节 → 0xFF）
+data    = 写入的数据
+corrupt = false.B
+```
+
+### 响应约束
+
+```scala
+// Channel D
+opcode  = TLOpcodeD.AccessAck (0)
+source  = 对应 Channel A 的 source
+size    = 0.U（写操作通常不关心 size）
+denied  = false.B
+```
+
+---
+
+## 1.3 PutPartialData（部分写操作）
+
+### 功能描述
+
+向指定地址写入部分数据，mask 指定哪些字节有效。
+
+### 时序规则
+
+与 PutFullData 相同，但 mask 不为全 1。
+
+### 参数约束
+
+```scala
+// 必须字段
+opcode  = TLOpcodeA.PutPartialData (1)
+param   = 0.U
+size    = log2(最大字节数)
+address = 地址（可能不对齐）
+source  = 请求 ID
+mask    = 字节掩码（例：写低 2 字节 → 0x03）
+data    = 写入的数据
+```
+
+### mask 编码规则
+
+```scala
+// dataBits = 64，8 字节
+val maskExamples = Seq(
+  0x01.U -> "写字节 0",
+  0x03.U -> "写字节 0-1",
+  0x0F.U -> "写字节 0-3",
+  0xF0.U -> "写字节 4-7",
+  0xFF.U -> "写全部 8 字节（等价 PutFullData）",
+  0x55.U -> "写字节 0,2,4,6（不连续）"
+)
+```
+
+### 实现要点
+
+**按字节写入**：
+```scala
+val writeData = Wire(Vec(beatBytes, UInt(8.W)))
+for (i <- 0 until beatBytes) {
+  when(io.tl_a.bits.mask(i)) {
+    mem(addr + i.U) := io.tl_a.bits.data((i+1)*8-1, i*8)
+  }
+}
+```
+
+---
+
+## 1.4 Arithmetic（原子算术操作）
+
+### 功能描述
+
+原子地执行读-修改-写操作，返回旧值。
+
+### 支持的操作
+
+| param | 操作 | 说明 |
+|-------|------|------|
+| 0 | MIN | mem[addr] = min(mem[addr], data) 有符号 |
+| 1 | MAX | mem[addr] = max(mem[addr], data) 有符号 |
+| 2 | MINU | mem[addr] = min(mem[addr], data) 无符号 |
+| 3 | MAXU | mem[addr] = max(mem[addr], data) 无符号 |
+| 4 | ADD | mem[addr] = mem[addr] + data |
+
+### 时序规则
+
+```
+时钟周期：    0        1-2      3
+              ──────────────────────
+Channel A
+  valid       ────┐          ┌────
+  opcode      Arith│         │
+  param       ADD  │         │
+  address     0x80000000     │
+  data        10             │
+              ────┘          └────
+
+Channel D
+  valid                  ──┐     ┌
+  opcode                Data│    │
+  data                   5  │    │  ← 旧值
+              ─────────────┘     └
+
+内存变化：
+  mem[0x80000000]：5 → 15（5 + 10）
+```
+
+### 参数约束
+
+```scala
+opcode  = TLOpcodeA.ArithmeticData (2)
+param   = 算术操作类型（0-4）
+size    = log2(字节数)
+address = 对齐地址
+source  = 请求 ID
+mask    = 全 1
+data    = 操作数
+```
+
+### 响应约束
+
+```scala
+opcode  = TLOpcodeD.AccessAckData (1)
+data    = 旧值（操作前的值）
+source  = 对应 Channel A 的 source
+```
+
+### 实现框架
+
+```scala
+val oldData = mem.read(address)
+val newData = WireDefault(oldData)
+
+switch(io.tl_a.bits.param) {
+  is(TLAtomicOp.ADD) {
+    newData := oldData + io.tl_a.bits.data
+  }
+  is(TLAtomicOp.MIN) {
+    newData := Mux(oldData.asSInt < io.tl_a.bits.data.asSInt,
+                   oldData, io.tl_a.bits.data)
+  }
+  is(TLAtomicOp.MINU) {
+    newData := Mux(oldData < io.tl_a.bits.data,
+                   oldData, io.tl_a.bits.data)
+  }
+  is(TLAtomicOp.MAX) {
+    newData := Mux(oldData.asSInt > io.tl_a.bits.data.asSInt,
+                   oldData, io.tl_a.bits.data)
+  }
+  is(TLAtomicOp.MAXU) {
+    newData := Mux(oldData > io.tl_a.bits.data,
+                   oldData, io.tl_a.bits.data)
+  }
+}
+
+mem.write(address, newData)
+io.tl_d.bits.data := oldData  // 返回旧值
+```
+
+---
+
+## 1.5 Logical（原子逻辑操作）
+
+### 功能描述
+
+原子地执行读-修改-写操作，返回旧值。
+
+### 支持的操作
+
+| param | 操作 | 说明 |
+|-------|------|------|
+| 0 | XOR | mem[addr] = mem[addr] ^ data |
+| 1 | OR | mem[addr] = mem[addr] \| data |
+| 2 | AND | mem[addr] = mem[addr] & data |
+| 3 | SWAP | mem[addr] = data（交换） |
+
+### 实现框架
+
+```scala
+val oldData = mem.read(address)
+val newData = WireDefault(oldData)
+
+switch(io.tl_a.bits.param) {
+  is(TLAtomicOp.XOR) {
+    newData := oldData ^ io.tl_a.bits.data
+  }
+  is(TLAtomicOp.OR) {
+    newData := oldData | io.tl_a.bits.data
+  }
+  is(TLAtomicOp.AND) {
+    newData := oldData & io.tl_a.bits.data
+  }
+  is(TLAtomicOp.SWAP) {
+    newData := io.tl_a.bits.data
+  }
+}
+
+mem.write(address, newData)
+io.tl_d.bits.data := oldData  // 返回旧值
+```
+
+---
+
+* 第 2 章：Manager / Slave 设计（与代码一致）
+
+## 2.1 TileLinkManager（多在途）
+
+源码：=src/main/scala/CPU/Common/TileLinkManager.scala=
+
+**接口**：
+- =req=：=Decoupled(TLMgrReq)=，调用者给出 opcode/param/size/address/mask/data 和自带的 tag；source 由 Manager 内部分配
+- =resp=：=Decoupled(TLMgrResp)=，返回 tag、data、denied、hasData（AccessAckData 为 true）
+- =tl=：=TileLinkC=，E 通道悬空（valid=0）
+
+**机制**：
+- =busy= 位图（=1 << sourceBits= 位）标记在途 source ID，=tags= 表保存每个 ID 对应的调用者 tag
+- 空闲 ID 用 =PriorityEncoder= 选最低位；无空闲 ID 时 =req.ready= 拉低
+- A 通道：=a.valid = req.valid && hasFree=，=req.ready = hasFree && a.ready=；=a.fire= 时置 busy 并写 tag
+- D 通道：=resp.valid = d.valid=，=d.ready = resp.ready=，tag 由 =tags(d.source)= 取出；=d.fire= 时清 busy
+- 断言：收到未在途 source 的响应即报错
+
+**已知取舍**：=req.ready= 组合依赖 =tl.a.ready=（Decoupled 允许，但会把总线 ready 透传到调用者）。当前保持现状，接入 Frontend/LSU 后按关键路径再决定是否加一级队列。
+
+---
+
+## 2.2 TileLinkSlave（Stage 2 子集）
+
+源码：=src/main/scala/CPU/Common/TileLinkSlave.scala=
+
+**后端接口** =TLSlaveMemIO=：
+- =req=：=Decoupled(TLSlaveMemReq)=（address/data/mask/write）
+- =resp=：=Valid(TLSlaveMemResp)=，读数据按序返回，延迟任意；写不产生响应
+
+**处理规则**：
+- Get / PutFullData / PutPartialData 且地址按 size 对齐：送入后端
+- Arithmetic / Logical / Intent / Acquire* 以及非对齐访问：不访问后端，返回 =denied=1=
+- 响应按请求顺序返回（TileLink 允许 Slave 按序返回）
+
+**结构**：
+- =metaQ=（深度 =depth=）保存每个请求的 D 通道 opcode、size、source、denied、needsRsp
+- =rspQ= 缓存后端读数据；在途读数不超过 =depth=，因此不会溢出（有断言）
+- D 通道：队首 =needsRsp= 时要等 =rspQ= 有数据才 valid
+
+**D 通道 opcode 映射**：
+
+| A 通道 | D 通道 |
+|--------|--------|
+| Get / ArithmeticData / LogicalData | AccessAckData |
+| PutFullData / PutPartialData | AccessAck |
+| Intent | HintAck |
+| 其他（Acquire*） | AccessAck（denied=1） |
+
+对 Arithmetic/Logical 返回 AccessAckData 加 denied，数据为 0。
+
+**Stage 2 现状**：原子操作的 Slave 侧执行尚未实现，只有 Get/Put 真正落地；规范层面（01 章）仍定义了完整语义。
+
+---
+
+## 2.3 乱序响应处理
+
+- 请求表即 Manager 内的 =busy= + =tags=，以 source ID 为索引
+- 响应乱序到达时直接按 =d.source= 查表，不依赖到达顺序
+- ID 释放后可立即复用，下一个请求获得最低的空闲 ID
+- Slave 自身按序返回，乱序只在更复杂的从设备（桥、互连）后才会出现；Manager 一侧已用 =TLMgrOnly= 测试手动乱序验证
+
+---
+
+* 第 3 章：Chisel 实现
+
+## 3.1 参数化 Bundle 定义
+
+### TileLinkParams
+
+```scala
+case class TileLinkParams(
+  addressBits: Int = 64,
+  dataBits: Int = 64,        // Stage 2: 64-bit, Stage 6: 128-bit
+  sizeBits: Int = 3,
+  sourceBits: Int = 4,       // 16 concurrent transactions
+  sinkBits: Int = 1,
+  maskBits: Int = -1,        // auto: dataBits / 8
+  beatBytes: Int = -1        // auto: dataBits / 8
+) {
+  require(dataBits == 64 || dataBits == 128, "dataBits must be 64 or 128")
+  require(sourceBits >= 1 && sourceBits <= 8, "sourceBits must be 1-8")
+
+  val maskBitsCalc: Int = if (maskBits == -1) dataBits / 8 else maskBits
+  val beatBytesCalc: Int = if (beatBytes == -1) dataBits / 8 else beatBytes
+
+  require(maskBitsCalc == dataBits / 8, "maskBits must equal dataBits / 8")
+  require(beatBytesCalc == dataBits / 8, "beatBytes must equal dataBits / 8")
+}
+```
+
+### TileLinkA
+
+```scala
+class TileLinkA(implicit p: TileLinkParams) extends Bundle {
+  val opcode  = UInt(3.W)
+  val param   = UInt(3.W)
+  val size    = UInt(3.W)
+  val source  = UInt(p.sourceBits.W)
+  val address = UInt(p.addressBits.W)
+  val mask    = UInt(p.maskBitsCalc.W)
+  val data    = UInt(p.dataBits.W)
+  val corrupt = Bool()
+}
+```
+
+### TileLinkD
+
+```scala
+class TileLinkD(implicit p: TileLinkParams) extends Bundle {
+  val opcode  = UInt(3.W)
+  val param   = UInt(2.W)
+  val size    = UInt(3.W)
+  val source  = UInt(p.sourceBits.W)
+  val sink    = UInt(p.sinkBits.W)
+  val denied  = Bool()
+  val data    = UInt(p.dataBits.W)
+  val corrupt = Bool()
+}
+```
+
+### TileLinkC
+
+```scala
+class TileLinkE(implicit p: TileLinkParams) extends Bundle {
+  val sink = UInt(p.sinkBits.W)
+}
+
+class TileLinkC(implicit p: TileLinkParams) extends Bundle {
+  val a = Decoupled(new TileLinkA)
+  val d = Flipped(Decoupled(new TileLinkD))
+  val e = Decoupled(new TileLinkE)  // tied off in Stage 2, used from Stage 6
+}
+```
+
+---
+
+## 3.2 操作码枚举
+
+```scala
+object TLOpcodeA {
+  val width = 3.W
+  val PutFullData    = 0.U(width)
+  val PutPartialData = 1.U(width)
+  val ArithmeticData = 2.U(width)
+  val LogicalData    = 3.U(width)
+  val Get            = 4.U(width)
+  val Intent         = 5.U(width)  // Stage 6
+  val AcquireBlock   = 6.U(width)  // Stage 6
+  val AcquirePerm    = 7.U(width)  // Stage 6
+}
+
+object TLOpcodeD {
+  val width = 3.W
+  val AccessAck     = 0.U(width)
+  val AccessAckData = 1.U(width)
+  val HintAck       = 2.U(width)
+  val Grant         = 4.U(width)  // Stage 6, without data
+  val GrantData     = 5.U(width)  // Stage 6, with data
+  val ReleaseAck    = 6.U(width)  // Stage 6
+}
+
+object TLAtomicOp {
+  // Arithmetic
+  val MIN  = 0.U(3.W)
+  val MAX  = 1.U(3.W)
+  val MINU = 2.U(3.W)
+  val MAXU = 3.U(3.W)
+  val ADD  = 4.U(3.W)
+
+  // Logical
+  val XOR  = 0.U(3.W)
+  val OR   = 1.U(3.W)
+  val AND  = 2.U(3.W)
+  val SWAP = 3.U(3.W)
+}
+```
+
+---
+
+## 3.3 辅助函数
+
+### 对齐检查
+
+```scala
+object TileLinkHelper {
+  def isAligned(addr: UInt, size: UInt): Bool = {
+    val mask = (1.U << size) - 1.U
+    (addr & mask) === 0.U
+  }
+
+  def log2Size(bytes: Int): UInt = {
+    log2Ceil(bytes).U(3.W)
+  }
+
+  def fullMask(implicit p: TileLinkParams): UInt = {
+    Fill(p.beatBytesCalc, 1.U)
+  }
+}
+```
+
+### mask 编码
+
+```scala
+def byteMask(startByte: Int, numBytes: Int)
+            (implicit p: TileLinkParams): UInt = {
+  val mask = ((1 << numBytes) - 1) << startByte
+  mask.U(p.beatBytesCalc.W)
+}
+
+// 示例
+byteMask(0, 2)  // 0x03：写字节 0-1
+byteMask(4, 4)  // 0xF0：写字节 4-7
+```
+
+---
+
+* 第 4 章：验证策略
+
+## 4.1 单元测试（已实现）
+
+源码：=src/test/scala/MyCPU/tilelink/TileLinkSpec.scala=（ChiselSim + Verilator）
+
+运行：=./mill MyCPU.test.testOnly MyCPU.TileLinkSpec=
+
+**测试平台**：
+- =TLLoopback=：Manager -> Slave -> 带字节掩码的 256x64b 内存，读延迟 1 周期，=stall= 输入可拉低后端 =req.ready=
+- =TLMgrOnly=：只有 Manager，TileLink 口引出，由测试代码扮演 Slave，用于手动乱序返回
+
+**用例**：
+
+| 用例 | 验证点 |
+|------|--------|
+| 写后读 | PutFullData 后 Get 读回完整 doubleword，tag 匹配 |
+| PutPartialData | mask 只改被选中的字节 |
+| denied 路径 | Arithmetic、Intent、AcquireBlock、非对齐 Get 均返回 denied，hasData 符合预期 |
+| 多在途 | 4 个请求同时在途，tag 匹配 |
+| 背压 | 后端 stall 时 req.ready 为低；resp.ready 为低时响应保持 valid 且字段稳定 |
+| 乱序响应 | D 通道按 1、0、2 返回，tag 与 data 仍对应；source ID 唯一；释放后复用最低空闲 ID |
+
+**未覆盖**：
+- Slave 按序返回，乱序只在 Manager 侧验证
+- source ID 耗尽（16 个全占满）后的阻塞
+- Arithmetic/Logical 的 Slave 侧执行（目前只验证 denied 路径）
+
+---
+
+## 4.2 集成测试
+
+### Frontend 取指测试
+
+```scala
+"Frontend with TileLink" should "fetch instructions correctly" in {
+  test(new FrontendWithTL) { dut =>
+    // 设置程序内存
+    val program = Seq(
+      0x00000013L,  // nop
+      0x00100093L,  // addi x1, x0, 1
+      0x00200113L   // addi x2, x0, 2
+    )
+    for ((inst, i) <- program.zipWithIndex) {
+      dut.io.mem.write(0x80000000L + i * 4, inst)
+    }
+
+    // 取指
+    for (inst <- program) {
+      dut.io.fetch_req.valid.poke(true.B)
+      dut.clock.step(3)  // 等待 TileLink 响应
+
+      dut.io.fetch_resp.valid.expect(true.B)
+      dut.io.fetch_resp.bits.inst.expect(inst.U)
+    }
+  }
+}
+```
+
+---
+
+## 4.3 性能测试
+
+### IPC 测量
+
+```scala
+class IPCMeasurement extends Module {
+  val io = IO(new Bundle {
+    val commit_count = Input(UInt(3.W))
+    val cycles = Output(UInt(64.W))
+    val instret = Output(UInt(64.W))
+    val ipc = Output(UInt(32.W))
+  })
+
+  val cycle_cnt = RegInit(0.U(64.W))
+  val inst_cnt = RegInit(0.U(64.W))
+
+  cycle_cnt := cycle_cnt + 1.U
+  inst_cnt := inst_cnt + io.commit_count
+
+  io.cycles := cycle_cnt
+  io.instret := inst_cnt
+  io.ipc := (inst_cnt * 1000.U) / cycle_cnt  // IPC × 1000
+}
+```
+
+---
+
+* 总结
+
+## 阶段 2 实现要点
+
+**5 个操作**：
+- Get、PutFullData、PutPartialData
+- Arithmetic、Logical
+
+**状态机**：
+- Manager：发送请求、等待响应、处理响应
+- Slave：接收请求、访问内存、发送响应
+
+**乱序处理**：
+- 请求表管理 source ID
+- 响应匹配通过 source 字段
+
+**参数化**：
+- dataBits：64 (阶段 2) / 128 (阶段 6)
+- sourceBits：4（16 个并发请求）
+
+**验证**：
+- 单元测试：协议合规、乱序响应
+- 集成测试：Frontend、LSU
+- 性能测试：IPC 测量
+
+---
+

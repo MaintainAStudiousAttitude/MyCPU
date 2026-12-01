@@ -1,0 +1,151 @@
+#+TITLE: TileLink 文档索引
+#+DATE: 2026-11-22
+#+STARTUP: overview
+
+* 概述
+
+本目录包含 MyCPU 项目的 TileLink 相关文档。
+
+** 设计方案
+
+MyCPU 采用 **TL-C 接口 + TL-UH 实现** 的设计：
+- 对外暴露完整 TL-C 接口
+- 阶段 2 实现 TL-UH 子集（单核）
+- 阶段 6 扩展为完整 TL-C 语义（多核）
+
+---
+
+* 文档清单（精简方案）
+
+## 核心设计文档（6 份）
+
+| # | 文档 | 说明 | 行数 | 状态 |
+|----|------|------|------|------|
+| 1 | [[file:01-tilelink-spec.org][01-tilelink-spec.org]] | TL-C 规范 + UH 矩阵 + 参数化 | ~1400 | ✓ 完成 |
+| 2 | [[file:02-tilelink-implementation.org][02-tilelink-implementation.org]] | TL-UH 操作 + 状态机 + Chisel 实现 | ~1500 | ✓ 完成 |
+| 3 | [[file:03-core-adaptation.org][03-core-adaptation.org]] | Frontend + LSU 改造设计 | ~900 | ✓ 完成 |
+| 4 | [[file:04-tilelink-axi4-bridge.org][04-tilelink-axi4-bridge.org]] | TL→AXI4 桥（UH+C） | ~1000 | ✓ 完成 |
+| 5 | [[file:05-clint-integration.org][05-clint-integration.org]] | CLINT + TestHarness 改造 | ~1000 | ✓ 完成 |
+| 6 | [[file:README.org][README.org]] | 索引 + 决策记录 | ~300 | ✓ 完成 |
+
+**总计**：6 份，~6100 行
+
+---
+
+* 快速导航
+
+## 按角色查找
+
+### 系统架构师
+1. [[file:01-tilelink-spec.org][01-tilelink-spec.org]] - TL-C 规范 + 实现矩阵
+2. [[file:05-clint-integration.org][05-clint-integration.org]] - 系统集成
+3. [[file:04-tilelink-axi4-bridge.org][04-tilelink-axi4-bridge.org]] - TL→AXI4 桥
+
+### RTL 编码者
+1. [[file:02-tilelink-implementation.org][02-tilelink-implementation.org]] - 状态机 + Chisel 实现
+2. [[file:03-core-adaptation.org][03-core-adaptation.org]] - Frontend + LSU 改造
+3. [[file:05-clint-integration.org][05-clint-integration.org]] - CLINT 设计
+
+### 验证工程师
+1. [[file:01-tilelink-spec.org][01-tilelink-spec.org]] - 协议规则
+2. [[file:02-tilelink-implementation.org][02-tilelink-implementation.org]] - 测试矩阵
+3. [[file:04-tilelink-axi4-bridge.org][04-tilelink-axi4-bridge.org]] - 桥验证
+
+### 项目管理者
+1. [[file:README.org][README.org]] - 设计决策 + 进度追踪
+2. [[file:archive/][archive/]] - 历史方案对比
+
+---
+
+* 实施进度
+
+**文档阶段 ✓ 完成（2026-11-22）**
+
+| 步骤 | 状态 |
+|------|------|
+| 2.1b-1：TL-C 规范定义 | ✓ 完成 |
+| 2.1b-2：TL-UH 实现设计 | ✓ 完成 |
+| 2.1b-3：核心接口改造设计 | ✓ 完成 |
+| 2.1b-4：TL→AXI4 桥设计 | ✓ 完成 |
+| 2.1b-5：CLINT + TestHarness 设计 | ✓ 完成 |
+
+**代码阶段 ✓ 核内部分完成（2026-12-01 宣布）**
+
+阶段 2 完成声明:核内部分通过。TL→AXI4 桥由用户另行实现与测试(端到端验证未做),dmem 背压并入阶段 4。详细豁免项见 docs/soc-roadmap.org 的“阶段 2 完成声明”。以下为 2026-11-25 的状态记录:
+
+已完成:TileLink 自实现（Manager/Slave/Router）、CLINT、Frontend 取指改 TileLink、dmem 临时适配器 SimpleMemToTileLink、SimSoc 拓扑、核内中断通路（IrqSpec 32/32）、Frontend 的 req.valid/req.ready 拆分（2026-11-28,前置 flow Queue reqq;拒收期间 redirect 的路径已在 imem 随机背压下走到并通过）。未完成:TL→AXI4 桥（用户另行完善）、Router 背压与同拍响应测试、随机延迟验证。UART 移到阶段 4。LSU 改造仍在阶段 4（适配器暂留）。05-clint-integration.org 是早期草稿,其地址解码和 msip 范围与代码不符,以 Common/CLINT.scala 为准（msip 0x0000、mtimecmp 0x4000、mtime 0xBFF8）。下表为原计划,仅供参考。
+
+| 步骤 | 内容 | 时间 |
+|------|------|------|
+| 2.1b-3 | TL-C Chisel 编码 | 2-3 天 |
+| 2.1b-4 | Frontend + LSU 改造 | 2-3 天 |
+| 2.1b-5 | TestHarness 改造 | 1-2 天 |
+| 2.1b-6 | TL→AXI4 桥实现 | 3-5 天 |
+| 2.1b-7 | CLINT 集成 | 4-5 天 |
+
+---
+
+* 关键设计决策
+
+## 为什么选择 TL-C 接口 + TL-UH 实现？
+
+**优势**：
+1. 接口完整（符合 TL-C 规范）
+2. 实现简洁（无转换层）
+3. 升级平滑（阶段 6 无需改核心）
+4. 成本最优（12-18 天）
+
+**对比**：
+
+| 方案 | 阶段 2 | 总成本（2+6） | 转换层 | 生态兼容 |
+|------|--------|--------------|--------|---------|
+| 纯 TL-UL | 12-18 天 | ~30-35 天 | - | 低 |
+| **TL-C/UH** | **12-18 天** | **~20-25 天** | **无** | **高** |
+| 完整 TL-C | 30+ 天 | ~35-45 天 | - | 高 |
+
+详见：[[file:document-simplification-plan.org][document-simplification-plan.org]]
+
+---
+
+* 术语表
+
+| 术语 | 说明 |
+|------|------|
+| TL-UL | TileLink Uncached Lightweight（无缓存轻量级） |
+| TL-UH | TileLink Uncached Heavyweight（无缓存重量级） |
+| TL-C | TileLink Cached（带缓存，支持一致性） |
+| Manager | TileLink 主设备（发起请求，如 CPU） |
+| Slave | TileLink 从设备（响应请求，如内存） |
+| Channel A | 请求通道 |
+| Channel D | 响应通道 |
+| Channel E | 确认通道 |
+| source | 请求 ID |
+| sink | 响应 ID |
+| denied | 访问被拒绝标志 |
+
+---
+
+* 参考资料
+
+## 官方文档
+
+- TileLink Specification v1.8（RISC-V Foundation）
+- RISC-V Privileged Specification
+- AXI4 Protocol Specification
+
+## 开源实现
+
+- Rocket-chip（SiFive）
+- BOOM（UC Berkeley）
+- Chipyard
+
+---
+
+* 更新记录
+
+| 日期 | 版本 | 说明 |
+|------|------|------|
+| 2026-11-22 | v0.1 | 创建索引，完成 2.1b-1 |
+
+---
+

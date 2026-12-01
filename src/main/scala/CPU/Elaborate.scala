@@ -19,6 +19,7 @@ object Elaborate extends App {
     fetchWidth = 2,
     decodeWidth = 2
   )
+  implicit val tlp: TileLinkParams = TileLinkParams()
   ChiselStage.emitSystemVerilogFile(
     new MyCoreTop,
     args = Array("--target-dir", outDir),  // 按模块拆分的 .sv 与 filelist.f 都写到这里

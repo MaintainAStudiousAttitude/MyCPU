@@ -1,0 +1,528 @@
+#+TITLE: 阶段 2.1b 详细实施计划：TileLink 核心子集
+#+DATE: 2026-11-22
+#+STARTUP: overview
+
+* 概述
+
+自实现完整的 TileLink-UL（Uncached Lightweight）核心子集，不依赖 rocket-chip/diplomacy。
+
+** 目标
+- ✓ 完整的通道定义（通道 A、D、E）
+- ✓ 完整的操作码支持（Get、Put、PutPartial、Arithmetic、Logical）
+- ✓ 完整的参数化设计（字节掩码、大小、source ID）
+- ✓ 易于升级到 TL-C（Cached）和 TL-H（Home）
+
+** 时间安排
+总计：12-18 工作日（6 个子步骤，2-3 天/步）
+
+* 子步骤 2.1b-1：TileLink 完整规范设计（2-3 天）
+
+## 任务
+
+设计和文档化完整的 TileLink-UL 规范。这是所有后续工作的基础。
+
+## 输出物
+
+创建以下文档：
+
+| 文件 | 内容 | 格式 |
+|------|------|------|
+| `docs/tilelink-spec.org` | TileLink 规范说明 | Org 文档 |
+| `docs/tilelink-protocol-design.org` | 协议细节与设计决策 | Org 文档 |
+| `src/main/scala/CPU/Common/TileLink.scala` | Chisel 实现骨架 | Scala 代码 |
+
+## 具体内容清单
+
+### 1. TileLink 规范文档（docs/tilelink-spec.org）
+
+包含以下部分：
+
+#### 1.1 通道定义
+
+**Channel A（请求）**：
+```
+字段          | 位宽      | 说明
+─────────────┼──────────┼──────────────────────
+opcode       | 3        | 操作类型
+param        | 3        | 操作参数
+size         | 3        | log2(字节数)
+source       | idWidth  | 请求 ID（用于乱序响应）
+address      | 64       | 物理地址
+mask         | 8        | 字节掩码
+data         | 64       | 写数据
+corrupt      | 1        | 数据损坏标志
+```
+
+**Channel D（响应）**：
+```
+字段          | 位宽      | 说明
+─────────────┼──────────┼──────────────────────
+opcode       | 3        | 响应类型
+param        | 2        | 响应参数
+size         | 3        | 返回数据大小
+source       | idWidth  | 对应请求的 source
+sink         | 1        | 返回 ID（通常 0）
+denied       | 1        | 是否拒绝访问
+data         | 64       | 读数据
+corrupt      | 1        | 数据损坏标志
+```
+
+**Channel E（确认）**：
+```
+字段          | 位宽      | 说明
+─────────────┼──────────┼──────────────────────
+sink         | 1        | 确认哪个 D 通道
+```
+
+#### 1.2 操作码定义
+
+**Channel A opcodes**：
+```
+操作         | 码值 | 说明
+─────────────┼─────┼────────────────────────
+PutFullData  | 0   | 完整数据写（mask 指定）
+PutPartial   | 1   | 部分数据写
+Arithmetic   | 2   | 原子算术操作
+Logical      | 3   | 原子逻辑操作
+Get          | 4   | 读
+Intent       | 5   | 预取提示
+Acquire      | 6   | 一致性 acquire（TL-C 用）
+HintAck      | 7   | 预取应答（TL-C 用）
+```
+
+**Channel D opcodes**：
+```
+操作         | 码值 | 说明
+─────────────┼─────┼────────────────────────
+AccessAck    | 0   | 写完成（无数据）
+AccessAckData| 1   | 读完成（带数据）
+HintAck      | 2   | 预取应答
+Release      | 3   | 一致性 release（TL-C 用）
+Probe        | 4   | 一致性 probe（TL-C 用）
+```
+
+#### 1.3 协议规则
+
+- 乱序返回：Channel D 的 source 必须匹配 Channel A 的 source，但响应可以不按请求顺序返回
+- 字节掩码：`mask[i]` 为 1 表示第 i 个字节有效
+- 大小编码：`size=0` → 1B, `size=1` → 2B, `size=2` → 4B, `size=3` → 8B
+- 地址对齐：访问地址必须与大小对齐（例 size=3 的访问地址低 3 位必须为 0）
+
+### 2. 协议设计决策文档（docs/tilelink-protocol-design.org）
+
+#### 2.1 设计限制（阶段 2 范围内）
+
+**支持的特性**：
+- ✓ Get（读取）
+- ✓ PutFullData（写）
+- ✓ PutPartial（写）
+- ✓ Arithmetic（AMO）
+- ✓ Logical（AMO）
+- ✓ 乱序响应
+
+**暂不支持**（阶段 4 升级到 TL-C 时）：
+- ✗ 一致性（Acquire/Release/Probe）
+- ✗ 多 sink ID（固定 0）
+- ✗ 预取（Intent）
+
+#### 2.2 参数化设计
+
+```scala
+case class TileLinkParams(
+  addrBits: Int = 64,     // 地址宽度
+  dataBits: Int = 64,     // 数据宽度
+  idBits: Int = 4,        // source ID 宽度（支持 2^idBits 个并发请求）
+
+  // 推导
+  maskBits: Int = dataBits / 8,
+  szBits: Int = 3  // 固定 3 位（0-7，支持 1B 到 128B）
+)
+```
+
+#### 2.3 FSM 状态机
+
+**主存端的 FSM**（后续用于 TestHarness 中的 TileLinkMemory）：
+
+```
+初始态 s_IDLE
+  ↓ 有请求到达（a.valid）
+  ↓
+s_WAIT_MEM（如果需要多周期）
+  ↓ 读/写完成
+  ↓
+s_RESP_DATA（返回数据）
+  ↓ d.ready
+  ↓
+s_IDLE
+```
+
+### 3. Chisel 实现骨架（src/main/scala/CPU/Common/TileLink.scala）
+
+包含以下 Scala class 定义：
+
+```scala
+// 操作码枚举
+object TLOpcode { ... }
+
+// 通道定义
+class TLChannelA { ... }
+class TLChannelD { ... }
+class TLChannelE { ... }
+
+// 完整接口
+class TileLinkUL { ... }
+
+// 参数类
+case class TileLinkParams { ... }
+
+// 便利函数
+object TLHelper { ... }
+```
+
+## 验收标准
+
+- [ ] `docs/tilelink-spec.org` 完成，包含完整的通道定义和操作码
+- [ ] `docs/tilelink-protocol-design.org` 完成，包含设计决策和 FSM
+- [ ] `src/main/scala/CPU/Common/TileLink.scala` 骨架完成，可编译通过
+- [ ] 文档已同步到 MEMORY.md
+
+---
+
+* 子步骤 2.1b-2：TileLink 模块实现（3-4 天）
+
+## 任务
+
+实现完整的 Chisel TileLink 模块，包括类型定义、接口和工具函数。
+
+## 输出物
+
+| 文件 | 内容 |
+|------|------|
+| `src/main/scala/CPU/Common/TileLink.scala` | 完整实现 |
+| `src/test/scala/MyCPU/TileLinkTest.scala` | 单元测试 |
+
+## 实施清单
+
+### 1. 完整的 Chisel 实现
+
+基于 `docs/tilelink-reference-impl.scala`，完整编写：
+- TLOpcode 对象
+- TLChannelA class
+- TLChannelD class
+- TLChannelE class
+- TileLinkUL interface
+- TLHelper 工具函数
+
+### 2. 单元测试
+
+简单的读写测试：
+- 写一个数据，读出验证
+- 多个并发请求的乱序响应
+- 字节掩码功能验证
+
+### 3. 编译验证
+
+```bash
+./mill MyCPU.compile
+```
+
+## 验收标准
+
+- [ ] `TileLink.scala` 完成，无编译错误
+- [ ] 所有类型定义符合规范文档
+- [ ] 单元测试通过
+- [ ] 代码注释完整
+
+---
+
+* 子步骤 2.1b-3：核心接口改造（2-3 天）
+
+## 任务
+
+修改 MyCoreTop 的 Frontend 和 LSU，从 SimpleMemIO 改为 TileLinkUL。
+
+## 改造清单
+
+### 1. Frontend（取指接口）
+
+**原接口**（testHarness.scala 中）：
+```scala
+val io = IO(new Bundle {
+  val imem = new SimpleMemIO
+})
+```
+
+**新接口**：
+```scala
+val io = IO(new Bundle {
+  val imem = new TileLinkUL
+})
+```
+
+**改造内容**：
+- `be/Frontend.scala`：改造取指请求生成逻辑
+  - 生成 Channel A 请求（Get 操作）
+  - 解析 Channel D 响应
+  - 处理多周期延迟
+
+**关键点**：
+- Get 请求的 source ID 可固定为 0（取指是单线程的）
+- 响应延迟从"固定 1 拍"改为"多拍不定"
+- 需要确保 `flush_in_flight` 能正确处理迟到的响应
+
+### 2. LSU（访存接口）
+
+**原接口**（testHarness.scala 中）：
+```scala
+val io = IO(new Bundle {
+  val dmem = new SimpleMemIO
+})
+```
+
+**新接口**：
+```scala
+val io = IO(new Bundle {
+  val dmem = new TileLinkUL
+})
+```
+
+**改造内容**：
+- `be/excuUnit/lsu.scala`：改造访存逻辑
+  - 读：生成 Get 请求，根据 size 和 addr 生成 mask
+  - 写：生成 PutFullData/PutPartial 请求
+  - 乱序处理：用 source ID 区分不同的请求
+
+**关键点**：
+- 乱序返回需要匹配 source ID
+- 字节掩码从"testHarness 生成"改为"LSU 计算"
+- 写完成响应（AccessAck）需要正确处理
+
+### 3. 顶层连线（be-pipeline.scala）
+
+重新连接 Frontend/LSU 和 TileLink 总线。
+
+## 验收标准
+
+- [ ] 编译通过
+- [ ] 无新的 lint 警告
+- [ ] Frontend 取指逻辑正确
+- [ ] LSU 访存逻辑正确
+
+---
+
+* 子步骤 2.1b-4：测试框架改造（1-2 天）
+
+## 任务
+
+改造 TestHarness，使用新的 TileLinkMemory 替代旧的 Mem。
+
+## 改造内容
+
+### 1. 新建 TileLinkMemory 模块
+
+在 `testHarness.scala` 中创建：
+```scala
+class TileLinkMemory(
+  size: Int = 131072,
+  addrWidth: Int = 64,
+  idWidth: Int = 4,
+  readLatency: Int = 2  // 可配置延迟
+) extends Module {
+  val io = IO(new TileLinkUL)
+
+  // 实现：
+  // - 内存存储（Mem）
+  // - 请求处理（读/写）
+  // - 响应生成
+  // - 延迟模拟
+}
+```
+
+### 2. 更新 SimSoc
+
+```scala
+class SimSoc(hexPath: String = "")(implicit p: CoreParams)
+extends Module {
+  val mem = Module(new TileLinkMemory())
+
+  core.io.imem <> mem.io  // 或分离 imem/dmem 总线
+  core.io.dmem <> mem.io
+}
+```
+
+### 3. 后门加载（Load Port）
+
+保留原有的后门加载功能，确保测试程序可以被加载到内存。
+
+## 验收标准
+
+- [ ] `TileLinkMemory` 编译通过
+- [ ] `TestHarness` 编译通过
+- [ ] 后门加载功能完好
+
+---
+
+* 子步骤 2.1b-5：TileLink2AXI4 桥设计与实现（3-5 天）
+
+## 任务
+
+设计并实现 TileLink-UL 到 AXI4 的协议桥。这是连接外设和 DDR 的关键。
+
+## 设计文档
+
+创建 `docs/tilelink2axi4-bridge-design.org`：
+
+### 1. 接口定义
+
+**TileLink 侧**：Channel A（请求）、Channel D（响应）、Channel E（确认）
+
+**AXI4 侧**：
+```
+读地址通道：AR（address, size, id, len, burst, ...）
+读数据通道：R（data, resp, id, ...）
+写地址通道：AW（address, size, id, len, burst, ...）
+写数据通道：W（data, strb, ...）
+写响应通道：B（resp, id, ...）
+```
+
+### 2. 转换规则
+
+**TL Get → AXI4 Read**：
+```
+TL.opcode    = Get
+TL.size      = sz
+TL.address   = addr
+TL.source    = id
+
+↓ 转换为
+
+AXI.AR.addr  = addr
+AXI.AR.size  = sz
+AXI.AR.id    = id（来自 TL.source）
+AXI.AR.len   = 0（单拍读）
+AXI.AR.burst = INCR（增量模式）
+```
+
+**TL Put → AXI4 Write**：
+```
+TL.opcode    = PutFullData
+TL.size      = sz
+TL.address   = addr
+TL.data      = data
+TL.mask      = mask
+
+↓ 转换为
+
+AXI.AW.addr  = addr
+AXI.AW.size  = sz
+AXI.W.data   = data
+AXI.W.strb   = mask
+```
+
+### 3. 乱序处理
+
+使用 ID 标记跟踪请求-响应对应关系。
+
+## 实现
+
+在 `src/main/scala/CPU/Common/TileLink2AXI4.scala` 中实现：
+
+```scala
+class TileLink2AXI4(
+  tlParams: TileLinkParams,
+  axiParams: AXI4Params
+) extends Module {
+  val io = IO(new Bundle {
+    val tl = new TileLinkUL(tlParams)
+    val axi = new AXI4Bus(axiParams)
+  })
+
+  // 实现转换逻辑
+}
+```
+
+## 验收标准
+
+- [ ] 设计文档完成
+- [ ] 桥编译通过
+- [ ] 基本的读写转换正确
+- [ ] 乱序处理正确
+
+---
+
+* 子步骤 2.1b-6：CLINT 集成与最终验证（4-5 天）
+
+## 任务
+
+集成 CLINT（Core Local INTerrupt）模块，验证完整的中断机制。
+
+## CLINT 实现
+
+创建 `src/main/scala/CPU/Common/CLINT.scala`：
+
+```scala
+class CLINT extends Module {
+  val io = IO(new Bundle {
+    // TileLink 从接口
+    val tl = new TileLinkUL.Slave
+
+    // 中断输出
+    val timer_irq = Output(Bool())  // mtime 中断
+    val soft_irq  = Output(Bool())  // 软件中断
+  })
+
+  // 寄存器：
+  // - mtime：当前时间
+  // - mtimecmp：比较值
+  // - msip：软件中断
+}
+```
+
+## 顶层集成
+
+```
+MyCoreTop
+  ├─ imem ──┐
+  │         TileLink2AXI4 ──┐
+  └─ dmem ──┘               │
+                            │
+                       AXI4 Mux
+                            │
+                    ┌───────┼────────┐
+                    ↓       ↓        ↓
+                 TileLinkMemory  CLINT  ...
+```
+
+## 中断接入
+
+在 MyCoreTop 中添加中断输入端口，连接到 CSR 文件。
+
+## 验证
+
+- [ ] CLINT 编译通过
+- [ ] 中断信号能正确传递
+- [ ] rv64ui-p 基线重新验证（47/53）
+- [ ] 简单的中断测试通过
+
+---
+
+* 总体时间表
+
+| 子步骤 | 内容 | 预计天数 | 累计天数 |
+|--------|------|---------|---------|
+| 2.1b-1 | TL 规范设计 | 2-3 | 2-3 |
+| 2.1b-2 | TL 实现 | 3-4 | 5-7 |
+| 2.1b-3 | 核心改造 | 2-3 | 7-10 |
+| 2.1b-4 | 测试框架 | 1-2 | 8-12 |
+| 2.1b-5 | 桥设计实现 | 3-5 | 11-17 |
+| 2.1b-6 | CLINT 集成 | 4-5 | 15-22 |
+
+**总计**：12-18 个工作日
+
+* 注意事项
+
+1. **增量开发**：每个子步骤完成后立即编译验证
+2. **分支管理**：在 `stage2/tilelink-impl` 分支上开发
+3. **文档同步**：每个阶段更新 `docs/soc-roadmap.org`
+4. **基线验证**：每个大步骤后验证 rv64ui-p 基线
+5. **代码复用**：参考 `docs/tilelink-reference-impl.scala`

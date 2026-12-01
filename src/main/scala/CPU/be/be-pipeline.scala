@@ -16,6 +16,10 @@ extends Bundle
 
     val dmem = new SimpleMemIO
 
+    // 中断电平输入 (来自 CLINT), 接到 CSR 的 mip
+    val timer_irq = Input(Bool())
+    val soft_irq  = Input(Bool())
+
     val bpu_update = Output(Valid(new BpuUpdate))
 
     val debug_commit      = Output(Vec(p.decodeWidth, new CommitDebug))
@@ -137,6 +141,12 @@ with MyCPU.common.constants.RISCVConsts
 
   // [NEW] 异常信息: ROB -> CSR (通用异常写 mepc/mcause/mtval)
   csr.io.exc_info := rob.io.exc_info
+
+  // 中断: CLINT 电平 -> CSR (mip/mie 判断) -> ROB (提交点接受)
+  csr.io.timer_irq := io.timer_irq
+  csr.io.soft_irq  := io.soft_irq
+  rob.io.irq_pending := csr.io.irq_pending
+  rob.io.irq_cause   := csr.io.irq_cause
 
   prf.io.wb_csr_valid := rob.io.csr_wb_valid
   prf.io.wb_csr_pdst  := rob.io.csr_wb_pdst

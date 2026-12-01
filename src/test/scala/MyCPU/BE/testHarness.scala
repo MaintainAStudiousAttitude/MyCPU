@@ -6,7 +6,7 @@ import chisel3.util.experimental.loadMemoryFromFileInline
 
 import MyCPU.common._
 
-class SimSoc(hexPath: String = "")(implicit p: CoreParams)
+class SimSoc(hexPath: String = "", stallLevel: Int = 0)(implicit p: CoreParams, tlp: TileLinkParams)
 extends Module
 with MyCPU.common.constants.ScalaOpConsts {
   val io = IO(new Bundle {
@@ -50,38 +50,51 @@ with MyCPU.common.constants.ScalaOpConsts {
     addr(63, 20) === "h000000000800".U  // 高 44 位必须是 0x0000_0000_0800
   }
 
-  // --- 前端取指 ---
-  val if_req = core.io.imem.req
- // halt 后停止接收新的取指请求，流水线自然排空
-  core.io.imem.req.ready := !halt_reg
+  // --- 前端取指 (TileLink) ---
+  // TileLinkSlave 的后端读 sim_mem, 1 拍读延迟; halt 后停止接收新的取指请求, 流水线自然排空
+  val imem_slv = Module(new TileLinkSlave())
+  imem_slv.io.tl <> core.io.imem
+  // 随机背压 (stallLevel 0..15, 0 = 关闭): A 通道 ready 与 D 通道 valid 按 LFSR 随机拉低, 概率约 stallLevel/16
+  val imem_lfsr   = chisel3.util.random.LFSR(16)
+  val imem_astall = if (stallLevel > 0) imem_lfsr(3, 0) < stallLevel.U else false.B
+  val imem_dstall = if (stallLevel > 0) imem_lfsr(7, 4) < stallLevel.U else false.B
+  imem_slv.io.tl.a.valid := core.io.imem.a.valid && !halt_reg && !imem_astall
+  core.io.imem.a.ready   := imem_slv.io.tl.a.ready && !halt_reg && !imem_astall
+  core.io.imem.d.valid   := imem_slv.io.tl.d.valid && !imem_dstall
+  imem_slv.io.tl.d.ready := core.io.imem.d.ready && !imem_dstall
 
-  val if_word_addr = if_req.bits.addr(19, 3)
-  val if_fire      = if_req.valid && core.io.imem.req.ready
-
-  // 异步读 + 1 拍 RegNext 模拟 SyncReadMem 延迟
-  core.io.imem.resp.bits.data := RegNext(sim_mem.read(if_word_addr))
-  core.io.imem.resp.valid     := RegNext(if_fire && !halt_reg)
+  val if_mreq      = imem_slv.io.mem.req
+  val if_word_addr = if_mreq.bits.address(19, 3)
+  if_mreq.ready := true.B
+  imem_slv.io.mem.resp.valid     := RegNext(if_mreq.fire && !if_mreq.bits.write, false.B)
+  imem_slv.io.mem.resp.bits.data := RegNext(sim_mem.read(if_word_addr))
 
   // --- 后端访存 ---
-  val lsu_req = core.io.dmem.req
-  core.io.dmem.req.ready := !halt_reg
+  // dmem 经路由分流: CLINT @ 0x02000000 (64KB), 内存 @ 0x80000000 (1MB); 其余地址返回 denied
+  val dmem_slv    = Module(new TileLinkSlave())
+  val clint       = Module(new CLINT())
+  val dmem_router = Module(new TileLinkRouter(Seq(
+    (BigInt(0x02000000L), BigInt(0x10000)),
+    (BigInt(0x80000000L), BigInt(0x100000))
+  )))
+  dmem_router.io.in <> core.io.dmem
+  dmem_router.io.in.a.valid := core.io.dmem.a.valid && !halt_reg
+  core.io.dmem.a.ready      := dmem_router.io.in.a.ready && !halt_reg
+  clint.io.tl    <> dmem_router.io.out(0)
+  dmem_slv.io.tl <> dmem_router.io.out(1)
 
-  val lsu_word_addr = lsu_req.bits.addr(19, 3)
-  val is_write      = (lsu_req.bits.cmd === MC_W.U)
-  val lsu_fire      = lsu_req.valid && core.io.dmem.req.ready
+  // CLINT 的中断电平直接接核 (mip.MTIP / mip.MSIP)
+  core.io.timer_irq := clint.io.timer_irq
+  core.io.soft_irq  := clint.io.soft_irq
 
-  // 1. 根据访存大小生成基础掩码
-  val base_mask = WireDefault(0.U(8.W))
-  switch(lsu_req.bits.size) {
-    is(MT_B.U) { base_mask := "b00000001".U }
-    is(MT_H.U) { base_mask := "b00000011".U }
-    is(MT_W.U) { base_mask := "b00001111".U }
-    is(MT_D.U) { base_mask := "b11111111".U }
-  }
+  val lsu_req       = dmem_slv.io.mem.req
+  lsu_req.ready     := true.B
+  val lsu_word_addr = lsu_req.bits.address(19, 3)
+  val is_write      = lsu_req.bits.write
+  val lsu_fire      = lsu_req.fire
 
-  // 2. 根据地址低 3 位移位
-  val offset     = lsu_req.bits.addr(2, 0)
-  val wmask_8bit = (base_mask << offset)(7, 0)
+  // 1. 字节掩码直接来自 TileLink 的 mask (适配器已按地址偏移移位)
+  val wmask_8bit = lsu_req.bits.mask
 
   // 3. 展开成 64-bit 字节掩码
   val mask_64bit = Wire(Vec(8, UInt(8.W)))
@@ -104,8 +117,8 @@ with MyCPU.common.constants.ScalaOpConsts {
   }
 
   // 读数据打一拍
-  core.io.dmem.resp.bits.data := RegNext(lsu_rd_data)
-  core.io.dmem.resp.valid     := RegNext(lsu_fire && !is_write)
+  dmem_slv.io.mem.resp.bits.data := RegNext(lsu_rd_data)
+  dmem_slv.io.mem.resp.valid     := RegNext(lsu_fire && !is_write, false.B)
 
   // ==========================================
   // 2. 性能探针
@@ -137,15 +150,14 @@ with MyCPU.common.constants.ScalaOpConsts {
   // ==========================================
   // 3. tohost 监听 (终止仿真)
   // ==========================================
-  val is_writing_tohost = lsu_fire && is_write && (lsu_req.bits.addr === io.tohost_addr)
+  // tohost 按 8 字节字比较; 只响应写到字内偏移 0 的那次 (sw tohost), 随后的 tohost+4 写不会触发
+  val is_writing_tohost = lsu_fire && is_write && (lsu_req.bits.address(63, 3) === io.tohost_addr(63, 3)) && lsu_req.bits.mask(0)
 
   when(is_writing_tohost && !halt_reg) {
-    val effective = Mux1H(Seq(
-    (lsu_req.bits.size === MT_B.U) -> final_wdata(7, 0),
-    (lsu_req.bits.size === MT_H.U) -> final_wdata(15, 0),
-    (lsu_req.bits.size === MT_W.U) -> final_wdata(31, 0),
-    (lsu_req.bits.size === MT_D.U) -> final_wdata
-  ))
+    val tmask = lsu_req.bits.mask
+    val effective = Mux(tmask(7), final_wdata,
+                    Mux(tmask(3), final_wdata(31, 0),
+                    Mux(tmask(1), final_wdata(15, 0), final_wdata(7, 0))))
   halt_reg := true.B
   success_reg := (effective === 1.U)
   tohost_data_reg := effective
@@ -182,7 +194,7 @@ with MyCPU.common.constants.ScalaOpConsts {
 }
 
 // 顶层: 软复位封装. 仿真时 SimSoc 内所有寄存器可被 soft_reset 复位, 内存内容保留
-class TestHarness(hexPath: String = "")(implicit p: CoreParams) extends Module {
+class TestHarness(hexPath: String = "", stallLevel: Int = sys.env.getOrElse("IMEM_STALL", "0").toInt)(implicit p: CoreParams, tlp: TileLinkParams) extends Module {
   val io = IO(new Bundle {
     val soft_reset    = Input(Bool())
     val load_valid    = Input(Bool())
@@ -196,7 +208,7 @@ class TestHarness(hexPath: String = "")(implicit p: CoreParams) extends Module {
     val tohost_data   = Output(UInt(64.W))
   })
 
-  val soc = withReset(reset.asBool || io.soft_reset) { Module(new SimSoc(hexPath)) }
+  val soc = withReset(reset.asBool || io.soft_reset) { Module(new SimSoc(hexPath, stallLevel)) }
 
   soc.io.load_valid  := io.load_valid
   soc.io.load_addr   := io.load_addr

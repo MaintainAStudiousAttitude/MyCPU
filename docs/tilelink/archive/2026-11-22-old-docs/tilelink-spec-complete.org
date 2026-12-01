@@ -1,0 +1,572 @@
+#+TITLE: TileLink-UL 完整规范文档
+#+DATE: 2026-11-22
+#+STARTUP: overview
+
+* 概述
+
+本文档定义了 MyCPU 项目中自实现的 TileLink-UL（Uncached Lightweight）规范。
+
+** 适用范围
+
+- 适用于阶段 2（SoC 最小化）和阶段 3（M/A 扩展）
+- 为阶段 4（cache + TL-C）和阶段 6（双核 + Hub）预留扩展空间
+- 专注于单核、单数据流场景
+
+** 设计原则
+
+1. 完整性：所有必要的字段和操作码都有定义
+2. 可扩展性：易于升级到 TL-C（Cached）和 TL-H（Home）
+3. 可操作性：清晰的时序规则和状态转换
+4. 易实现性：适合硬件设计和验证
+
+* 通道定义
+
+## Channel A：Manager → Client（请求/命令）
+
+Channel A 用于发送读、写和原子操作请求。
+
+### 字段定义
+
+| 字段名 | 位宽 | 类型 | 说明 |
+|--------|------|------|------|
+| opcode | 3 | UInt | 操作类型（见操作码章节） |
+| param | 3 | UInt | 操作参数（取决于 opcode） |
+| size | 3 | UInt | log2(字节数)：0=1B, 1=2B, 2=4B, 3=8B, ... 7=128B |
+| source | idBits | UInt | 请求 ID，用于匹配响应。阶段 2 建议 idBits=4（支持 16 个并发） |
+| address | 64 | UInt | 物理地址（字节寻址） |
+| mask | 8 | UInt | 字节掩码。mask[i]=1 表示字节 i 有效。仅对 Put 有意义 |
+| data | 64 | UInt | 写数据（对 Put/Arithmetic/Logical 有效） |
+| corrupt | 1 | Bool | 数据是否损坏（可选，本规范建议固定为 0） |
+
+### 字段约束
+
+**address 对齐**：
+- size=k 的访问地址低 k 位必须为 0
+- 例：size=3（8字节）的访问地址必须 8 字节对齐（addr[2:0]=0）
+- 违反对齐会导致未定义行为（后续可升级为对齐异常）
+
+**mask 编码**：
+- 仅对 PutFullData 和 PutPartial 操作有效
+- mask[i]=1 表示字节 i 有效
+- 对 Get 和 Arithmetic 操作，mask 应为全 1（0xFF）
+- 例：写半字（2B）时，mask 可为 0x03（字节 0-1）或 0x0C（字节 2-3）
+
+**size 编码**：
+```
+size | 含义
+─────┼─────────
+  0  | 1 字节
+  1  | 2 字节
+  2  | 4 字节
+  3  | 8 字节
+  4  | 16 字节
+  5  | 32 字节
+  6  | 64 字节
+  7  | 128 字节
+```
+
+### 握手规则
+
+- 生产者（Manager）：当 `a_valid=1` 时，所有字段必须有效且保持稳定，直到 `a_ready=1`
+- 消费者（Client）：当 `a_ready=0` 时，表示无法接收新请求
+- 握手发生在：`a_valid & a_ready` 为 1 时
+- 握手不影响其他通道
+
+---
+
+## Channel D：Client → Manager（响应/数据）
+
+Channel D 用于返回读数据、写完成确认和错误。
+
+### 字段定义
+
+| 字段名 | 位宽 | 类型 | 说明 |
+|--------|------|------|------|
+| opcode | 3 | UInt | 响应类型（见操作码章节） |
+| param | 2 | UInt | 响应参数（通常为 0） |
+| size | 3 | UInt | 返回数据大小（通常与请求的 size 相同） |
+| source | idBits | UInt | 对应请求的 source ID（用于乱序响应） |
+| sink | 1 | UInt | 返回 ID（本规范固定为 0） |
+| denied | 1 | Bool | 访问是否被拒绝（1=拒绝，0=成功） |
+| data | 64 | UInt | 读返回数据（对 AccessAckData 有效） |
+| corrupt | 1 | Bool | 数据是否损坏（可选，建议固定为 0） |
+
+### 握手规则
+
+- 生产者（Client）：当 `d_valid=1` 时，所有字段必须有效且保持稳定，直到 `d_ready=1`
+- 消费者（Manager）：当 `d_ready=0` 时，表示无法接收新响应
+- 握手发生在：`d_valid & d_ready` 为 1 时
+- 乱序返回：Channel D 的响应可以不按 Channel A 请求的顺序返回，但 source ID 必须匹配
+
+---
+
+## Channel E：Manager → Client（确认）
+
+Channel E 用于确认已接收到响应数据。对于 UL 层，可选。
+
+### 字段定义
+
+| 字段名 | 位宽 | 类型 | 说明 |
+|--------|------|------|------|
+| sink | 1 | UInt | 确认哪个响应（通常为 0） |
+
+### 使用说明
+
+- 阶段 2 可暂不实现 Channel E（简化设计）
+- 阶段 4 升级到 TL-C 时，Channel E 用于一致性确认
+
+---
+
+* 操作码定义
+
+## Channel A 操作码
+
+### Get（读���
+
+**操作码**：4
+
+**用途**：从内存读取数据
+
+**字段要求**：
+- `param` = 0
+- `mask` = 0xFF（全 1）
+- `data` 无意义
+
+**对应响应**：Channel D 的 `AccessAckData`（带读数据）
+
+**示例**：
+```
+读 8 字节数据，地址 0x80001000：
+  opcode=4, size=3, address=0x80001000, source=0, mask=0xFF
+```
+
+### PutFullData（完整写）
+
+**操作码**：0
+
+**用途**：按 mask 指定的字节位置写入数据
+
+**字段要求**：
+- `param` = 0
+- `mask` 指定哪些字节有效
+- `data` 包含写入数据
+
+**对应响应**：Channel D 的 `AccessAck`（无数据的确认）
+
+**示例**：
+```
+写 2 字节数据（0xABCD）到地址 0x80001000：
+  opcode=0, size=1, address=0x80001000, source=0,
+  mask=0x03, data=0x0000ABCD
+```
+
+### PutPartial（部分写）
+
+**操作码**：1
+
+**用途**：与 PutFullData 相同，支持部分字节写
+
+**说明**：
+- 在本规范中，PutPartial 和 PutFullData 行为相同
+- 都通过 mask 指定有效字节
+- 两者的区别更多是语义上的（供协议升级时使用）
+
+### Arithmetic（原子算术操作）
+
+**操作码**：2
+
+**用途**：原子的读-修改-写操作（AMO）
+
+**参数 param 编码**：
+```
+param | 操作
+──────┼─────────────────
+  0   | ADD（加法）
+  1   | MIN（无符号最小值）
+  2   | MINU（有符号最小值）
+  3   | MAX（无符号最大值）
+  4   | MAXU（有符号最大值）
+  5   | 保留
+  6   | 保留
+  7   | 保留
+```
+
+**字段要求**：
+- `mask` = 0xFF
+- `data` 包含操作数
+
+**对应响应**：Channel D 的 `AccessAckData`（返回原值）
+
+**示例**：
+```
+原子加：内存地址 0x80001000 的值加 1
+  opcode=2, param=0, size=3, address=0x80001000,
+  source=0, mask=0xFF, data=1
+```
+
+### Logical（原子逻辑操作）
+
+**操作码**：3
+
+**用途**：原子的逻辑操作（AMO）
+
+**参数 param 编码**：
+```
+param | 操作
+──────┼──────────
+  0   | XOR
+  1   | OR
+  2   | AND
+  3   | SWAP
+  4   | 保留
+  5   | 保留
+  6   | 保留
+  7   | 保留
+```
+
+**字段要求**：
+- `mask` = 0xFF
+- `data` 包含操作数
+
+**对应响应**：Channel D 的 `AccessAckData`（返回原值）
+
+**示例**：
+```
+原子交换：
+  opcode=3, param=3, size=3, address=0x80001000,
+  source=0, mask=0xFF, data=0x1234567890ABCDEF
+```
+
+### Intent（预取提示）
+
+**操作码**：5
+
+**用途**：向内存系统发送预取提示（可选）
+
+**说明**：
+- 阶段 2 可暂不实现
+- 阶段 4 升级到 TL-C 时使用
+
+---
+
+## Channel D 操作码
+
+### AccessAck（写完成）
+
+**操作码**：0
+
+**用途**：写操作完成确认（无返回数据）
+
+**使用场景**：
+- 响应 PutFullData / PutPartial 请求
+- 响应 Arithmetic / Logical 请求时，如果不需要返回原值
+
+**字段要求**：
+- `data` 无意义
+
+### AccessAckData（读完成）
+
+**操作码**：1
+
+**用途**：读操作完成，返回数据
+
+**使用场景**：
+- 响应 Get 请求
+- 响应 Arithmetic / Logical 请求（返回原值）
+
+**字段要求**：
+- `data` 包含读返回数据
+- 低 (size+1)*8 位有效，高位可为任意值
+
+**示例**：
+```
+8 字节读返回 0x1234567890ABCDEF：
+  opcode=1, size=3, data=0x1234567890ABCDEF
+
+4 字节读返回 0xDEADBEEF：
+  opcode=1, size=2, data=0x00000000DEADBEEF（高 32 位无关）
+```
+
+### HintAck（预取确认）
+
+**操作码**：2
+
+**用途**：预取提示的确认
+
+**说明**：
+- 阶段 2 可暂不实现
+- 对应 Channel A 的 Intent 操作
+
+---
+
+* 协议规则
+
+## 请求-响应对应关系
+
+**基本规则**：
+1. 每个 Channel A 请求必须收到恰好一个 Channel D 响应
+2. 响应通过 `source` ID 和 `opcode` 匹配请求
+3. 响应可以不按请求顺序返回（乱序）
+
+**对应关系表**：
+
+| Channel A opcode | Channel A param | 对应 Channel D opcode | 返回数据 |
+|-----------------|-----------------|----------------------|---------|
+| Get (4) | - | AccessAckData (1) | 是 |
+| PutFullData (0) | 0 | AccessAck (0) | 否 |
+| PutPartial (1) | 0 | AccessAck (0) | 否 |
+| Arithmetic (2) | 0-4 | AccessAckData (1) | 是 |
+| Logical (3) | 0-3 | AccessAckData (1) | 是 |
+| Intent (5) | - | HintAck (2) | 否 |
+
+## 乱序响应处理
+
+**要求**：
+1. Manager（MyCoreTop）必须能处理乱序的 Channel D 响应
+2. 通过 `source` ID 确定响应对应的请求
+3. 对于 Load：必须能重新排序，确保程序序的正确性
+4. 对于 Store：通常不需要返回数据，可顺序处理
+
+**实现建议**：
+- Frontend（取指）：source ID 固定为 0（取指是单线程的）
+- LSU（访存）：为每个并发请求分配唯一的 source ID，使用队列跟踪匹配
+
+## 背压处理
+
+**Channel A 背压**：
+- 当 `a_ready=0` 时，Manager 不能发送新请求
+- Manager 必须保持当前请求的所有字段稳定
+- 一旦 `a_ready=1`，握手立即发生
+
+**Channel D 背压**：
+- 当 `d_ready=0` 时，Manager 不能接收新响应
+- Client 必须保持当前响应的所有字段稳定
+- 一旦 `d_ready=1`，握手立即发生
+
+**关键**：背压可能导致流水线阻塞，需要在设计中考虑
+
+## 多操作并发
+
+**支持的并发度**：
+- 通过 `source` ID 编码（idBits=4 → 16 个并发请求）
+- Manager 可以同时有多个未完成的请求
+- Client 可以乱序返回响应
+
+**限制**：
+- 同一地址的访问没有特别约束（后续可升级为内存序规则）
+- 没有缓存一致性（UL 层不涉及）
+
+---
+
+* 时序规则
+
+## 通道独立性
+
+Channel A、D、E 完全独立：
+- 可以同时传输数据
+- 一个通道的背压不影响其他通道
+- 允许不对齐的时序（例如多个请求后再有响应）
+
+## 握手时序
+
+**标准 Ready-Valid 握手**：
+
+```
+时钟周期：  N      N+1      N+2
+           ───────────────────
+valid      ──────────┐  ┌────
+ready      ─┐  ┌─────┘  └──
+握手       X  ✓  X
+           ───────────────────
+```
+
+- 周期 N：valid=1, ready=0 → 握手不发生，等待
+- 周期 N+1：valid=1, ready=1 → 握手发生，数据锁存
+- 周期 N+2：valid=0 → 下一个请求
+
+## 多周期延迟
+
+**允许的延迟模式**：
+
+1. **立即响应**（1 拍）：
+   ```
+   请求：周期 N 握手
+   响应：周期 N+1 握手
+   ```
+
+2. **固定延迟**（N 拍）：
+   ```
+   请求：周期 0 握手
+   响应：周期 N 握手
+   ```
+
+3. **可变延迟**：
+   ```
+   请求：周期 0, 1, 3 握手
+   响应：周期 2, 1, 5 握手（乱序）
+   ```
+
+**要求**：
+- 响应的 `source` ID 必须对应某个未完成的请求
+- Manager 必须有能力追踪所有未完成的请求
+
+---
+
+* 错误处理
+
+## 访问错误
+
+**denied 字段**：
+- `denied=1` 表示访问被拒绝（无权限、非法地址等）
+- Manager 收到 denied 后的行为由上层协议定义
+
+**corrupt 字段**：
+- `corrupt=1` 表示数据已损坏
+- 本规范建议固定为 0
+- 升级到支持 ECC 时才使用
+
+## 未定义行为
+
+以下场景是未定义的（本规范不要求处理）：
+
+1. 地址未对齐访问
+2. size 超出支持范围（>7）
+3. 同一请求返回多个响应
+4. 响应的 source ID 无对应请求
+5. mask 和 data 不匹配（例 size=3 但只写 1 字节）
+
+**后续升级**：阶段 4 可升级为异常处理
+
+---
+
+* 参数化与配置
+
+## 推荐参数
+
+```scala
+case class TileLinkParams(
+  // 地址空间
+  addrBits: Int = 64,     // 地址宽度
+
+  // 数据宽度
+  dataBits: Int = 64,     // 数据宽度（通常 32 或 64）
+
+  // 并发度
+  idBits: Int = 4,        // source ID 宽度，支持 2^idBits 个并发
+
+  // 推导字段（不需要显式设置）
+  maskBits: Int = dataBits / 8,    // 字节掩码宽度
+  szBits: Int = 3                   // 大小编码宽度（固定 3）
+)
+```
+
+## 推荐值
+
+| 场景 | addrBits | dataBits | idBits | 说明 |
+|------|----------|----------|--------|------|
+| 单核 SoC | 64 | 64 | 4 | 支持 16 个并发请求 |
+| 双核 SoC | 64 | 64 | 5 | 支持 32 个并发请求 |
+| DDR 控制器 | 32 | 128 | 6 | 支持 64 个并发请求 |
+
+---
+
+* 升级路径
+
+## 升级到 TL-C（Cached）
+
+TL-C 添加以下特性：
+
+1. **新的 Channel A 操作码**：
+   - `Acquire` (6)：一致性 acquire
+   - 其他扩展
+
+2. **新的 Channel D 操作码**：
+   - `Probe` (4)：一致性 probe
+   - `Release` (3)：一致性 release
+
+3. **新的通道**：
+   - Channel E：确认（本规范中可选）
+
+4. **新的参数**：
+   - `probe`、`release` 等一致性相关信息
+
+**兼容性**：
+- 阶段 2 的 UL 请求在 TL-C 下仍然有效
+- 只需添加新的 opcode 处理逻辑
+- 不需要改变 Frontend/LSU 的基本接口
+
+---
+
+* 验证与测试
+
+## 验证清单
+
+规范实现完成后应验证：
+
+- [ ] 所有 opcode 的编码无冲突
+- [ ] 请求-响应的对应关系正确
+- [ ] 字段宽度计算无溢出
+- [ ] 参数化可支持不同配置
+- [ ] 升级路径不产生兼容性问题
+
+## 测试场景
+
+规范实现后应测试：
+
+| 测试 | 说明 |
+|------|------|
+| 单次读写 | 基本的读、写操作 |
+| 乱序响应 | 多个请求乱序返回 |
+| 背压处理 | 请求/响应背压的正确性 |
+| 多字节掩码 | 不同的 mask 组合 |
+| 原子操作 | Arithmetic 和 Logical 操作 |
+
+---
+
+* 附录：消息序列图
+
+## 简单读操作
+
+```
+Manager                 Client（内存）
+   |                       |
+   |------ Get req ------->|
+   |                       |
+   |                    [读取数据]
+   |                       |
+   |<--- AccessAckData ----|
+   |                       |
+```
+
+## 乱序读操作
+
+```
+时刻  Manager      Channel     Client
+  0   Get(id=0)  --------->
+  1   Get(id=1)  --------->
+  2                          [处理 id=1]
+  3                <-------- AccessAckData(id=1)
+  4                          [处理 id=0]
+  5                <-------- AccessAckData(id=0)
+```
+
+## 写操作
+
+```
+Manager                 Client（内存）
+   |                       |
+   |-- PutFullData req --->|
+   |                       |
+   |                    [写入数据]
+   |                       |
+   |<----- AccessAck ------|
+   |                       |
+```
+
+---
+
+* 参考资料
+
+- TileLink Specification v1.8（开源）
+- AXI4 Protocol Specification（Arm 官方）
+- 本项目参考实现：`docs/tilelink-reference-impl.scala`

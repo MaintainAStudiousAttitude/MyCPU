@@ -28,7 +28,7 @@ with MyCPU.common.constants.RISCVConsts
     val is_w = Bool()
 
     val mem_cmd = UInt(MC_SZ.W)
-    val mem_size = UInt(2.W) 
+    val mem_size = UInt(3.W)  // MT_D = 4 does not fit in 2 bits
     val mem_signed = Bool()
 
     val br_type = UInt(4.W)

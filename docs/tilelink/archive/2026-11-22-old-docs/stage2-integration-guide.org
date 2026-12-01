@@ -1,0 +1,593 @@
+#+TITLE: 阶段 2 - TileLink + CLINT 整体设计文档
+#+DATE: 2026-11-22
+#+STARTUP: overview
+
+* 文档导航
+
+本阶段包含以下核心设计文档，按实施顺序排列：
+
+| 文档 | 章节 | 用途 |
+|------|------|------|
+| 本文档 | - | 整体结构和集成指导 |
+| `tilelink-spec-complete.org` | 核心规范 | TileLink-UL 完整规范定义 |
+| `tilelink2axi4-bridge-design.org` | 总线桥 | TileLink 到 AXI4 的协议转换 |
+| `clint-design.org` | 中断控制 | CLINT 模块设计与中断机制 |
+| `stage2-tilelink-detailed-plan.org` | 实施计划 | 分步实施指南（6 个子步骤） |
+
+---
+
+* 阶段 2 目标与范围
+
+## 功能目标
+
+**实现完整的 SoC 总线基础设施**：
+1. ✓ 核心接口升级：SimpleMemIO → TileLink-UL
+2. ✓ 协议桥接：TileLink-UL ↔ AXI4
+3. ✓ 中断系统：CLINT（定时器中断 + 软件中断）
+4. ✓ 验证基线：rv64ui-p 47/53 重新通过
+
+## 硬件规模
+
+**单核 SoC 配置**：
+```
+MyCoreTop（核心）
+  ├─ Frontend（取指）────┐
+  │                       ├─ TileLink-UL
+  └─ LSU（访存）─────────┤
+                          ├─ TileLink Crossbar（可选）
+                          │
+                    ┌─────┴─────┐
+                    ↓           ↓
+              TileLinkMemory   CLINT
+                (模拟内存)    (中断)
+```
+
+## 时间范围
+
+**纯文档阶段（本次）**：
+- 创建 4 份设计文档
+- 建立完整的规范和集成指导
+- 预计 1 次会话完成
+
+**代码实现阶段（下一阶段）**：
+- 2.1b-1 至 2.1b-6：12-18 工作日（不在本次范围）
+
+---
+
+* 总体架构
+
+## 系统框图
+
+```
+┌─────────────────────────────────────────────────────��┐
+│                   MyCoreTop（核心）                   │
+├──────────────────────────────────────────────────────┤
+│                                                      │
+│  Frontend ─┐                                 ┌─ CSR │
+│            ├─ TileLink-UL Bus ───────┐      │      │
+│  LSU ──────┘                         │      └─ 中断 │
+│                                      │             │
+└──────────────────────────────────────┼─────────────┘
+                                       │
+                    ┌──────────────────┤
+                    │                  │
+              ┌─────┴────┐        ┌────┴──────┐
+              ↓          ↓        ↓           ↓
+         (内存侧)  (时序分析)  CLINT      扩展
+              │          │        │           │
+         TL→Mem    TL→AXI4   TL接口      (未来)
+```
+
+## 通信流向
+
+### 读数据流
+
+```
+Frontend/LSU 发送 Get 请求
+  │
+  ├─ opcode=4, source=id, address=addr, size=sz
+  │
+  v
+TileLink-UL Bus
+  │
+  ├─ [总线仲裁]（可选）
+  │
+  v
+TileLinkMemory / 其他从设备
+  │
+  ├─ 读取数据
+  │
+  v
+返回 AccessAckData 响应
+  │
+  ├─ opcode=1, source=id, data=rdata
+  │
+  v
+Frontend/LSU 接收响应
+  │
+  └─ 写回寄存器 / 更新状态
+```
+
+### 写数据流
+
+```
+LSU 发送 Put 请求
+  │
+  ├─ opcode=0, address=addr, data=wdata, mask=wmask
+  │
+  v
+TileLink-UL Bus
+  │
+  ├─ [总线仲裁]（可选）
+  │
+  v
+TileLinkMemory / 其他从设备
+  │
+  ├─ 写入数据
+  │
+  v
+返回 AccessAck 响应
+  │
+  ├─ opcode=0, source=id
+  │
+  v
+LSU 接收响应
+  │
+  └─ 更新 store buffer 状态
+```
+
+### 中断流向
+
+```
+CLINT 检测到事件
+  │
+  ├─ mtime >= mtimecmp → timer_irq
+  │
+  ├─ msip[0] = 1 → soft_irq
+  │
+  v
+CSR 文件读取中断信号
+  │
+  ├─ mip.MTIP ← timer_irq
+  ├─ mip.MSIP ← soft_irq
+  │
+  v
+异常处理逻辑检测中断
+  │
+  ├─ 若 mie & mip ≠ 0，跳转 mtvec
+  │
+  v
+中断处理程序执行
+  │
+  └─ 更新 mtimecmp 或清除 msip
+```
+
+---
+
+* 核心接口定义
+
+## TileLink-UL 接口规范
+
+### 参数
+
+```scala
+case class TileLinkParams(
+  addrBits: Int = 64,     // 地址位宽
+  dataBits: Int = 64,     // 数据位宽
+  idBits: Int = 4         // source ID 位宽（支持 16 并发）
+)
+```
+
+### 通道
+
+**Channel A（请求）**：
+- 操作：Get、PutFullData、PutPartial、Arithmetic、Logical
+- 字段：opcode, param, size, source, address, mask, data, corrupt
+
+**Channel D（响应）**：
+- 操作：AccessAck、AccessAckData、HintAck
+- 字段：opcode, param, size, source, sink, denied, data, corrupt
+
+**Channel E（确认）**：
+- 操作：确认（可选）
+
+详见 `tilelink-spec-complete.org`。
+
+## 组件接口
+
+### MyCoreTop
+
+```scala
+class MyCoreTop(implicit p: CoreParams) extends Module {
+  val io = IO(new Bundle {
+    // 原有接口
+    val imem = new SimpleMemIO    // ← 改为 TileLinkUL
+    val dmem = new SimpleMemIO    // ← 改为 TileLinkUL
+
+    // 新增中断
+    val timer_irq = Input(Bool())  // ← 新增
+    val soft_irq  = Input(Bool())  // ← 新增
+  })
+}
+```
+
+### CLINT
+
+```scala
+class CLINT(implicit p: TileLinkParams) extends Module {
+  val io = IO(new Bundle {
+    // TileLink 从接口
+    val tl = Flipped(new TileLinkUL)
+
+    // 中断输出
+    val timer_irq = Output(Vec(numHarts, Bool()))
+    val soft_irq  = Output(Vec(numHarts, Bool()))
+  })
+}
+```
+
+### TileLink2AXI4 桥
+
+```scala
+class TileLink2AXI4(
+  tlParams: TileLinkParams,
+  axiParams: AXI4Params
+) extends Module {
+  val io = IO(new Bundle {
+    val tl  = Flipped(new TileLinkUL(tlParams))
+    val axi = new AXI4Bus(axiParams)
+  })
+}
+```
+
+---
+
+* 寄存器地址映射
+
+## 完整的地址空间
+
+```
+物理地址范围           | 大小    | 设备/功能
+─────────────────────┼─────────┼─────────────────────
+0x80000000-0x87FFFFFF| 128 MB  | 主内存
+0x02000000-0x0200BFFF| 48 KB   | CLINT
+  - 0x02000000-0x03FFF: msip[0..1023]
+  - 0x04000000-0xBFF7: mtimecmp[0..1023]
+  - 0x0BFF8-0xBFFF: mtime
+0x0C000000-0x0FFFFFFF| 64 MB   | PLIC（后续）
+0x10000000-0x10000FFF| 4 KB    | UART（后续）
+0x...                | ...     | 其他外设（后续）
+```
+
+## CLINT 寄存器详情
+
+| 偏移地址 | 名称 | 宽度 | Hart | 说明 |
+|---------|------|------|------|------|
+| 0x0000 | msip[0] | 32 | 0 | 软件中断位 |
+| 0x4000 | mtimecmp[0] | 64 | 0 | 定时器比较值 |
+| 0xBFF8 | mtime | 64 | - | 时间计数器（全局） |
+
+详见 `clint-design.org`。
+
+---
+
+* 时序和延迟特性
+
+## 单次访问延迟（从请求到响应）
+
+### 内存访问
+
+```
+Timeline (假设 1 拍/操作)：
+
+周期  Frontend/LSU    TileLink    TileLinkMemory    Channel D
+  0   Get 请求 →
+  1                   a_valid ─→
+  2                              内存读取
+  3                              返回数据 →
+  4                                        d_valid →
+  5   读数据返回 ←
+     ─────────────────────────────────────────────
+     总延迟：5-6 个系统周期
+```
+
+### 实际延迟取决于
+
+1. **TileLink 总线延迟**：通常 1-2 拍
+2. **内存延迟**：BRAM 1-2 拍，DDR 10-20+ 拍
+3. **响应背压**：如果流水线阻塞，延迟更长
+
+## 中断响应延迟
+
+```
+Timeline (从条件触发到中断处理)：
+
+周期  CLINT          CSR          ROB         PC
+  0   mtime >= mtimecmp
+  1   timer_irq = 1 ─→
+  2                  mip.MTIP ← ─→
+  3                              检测到中断
+  4                                      跳转 mtvec
+  ─────────────────────────────────────────────────
+  总延迟：4-6 个系统周期
+```
+
+---
+
+* 乱序处理与背压
+
+## 乱序响应管理
+
+TileLink-UL 支持乱序响应，通过 source ID 匹配：
+
+```
+请求序列（按发送顺序）：
+  Get(source=0, addr=0x80001000)  → 时刻 0
+  Get(source=1, addr=0x80002000)  → 时刻 1
+
+响应序列（可能乱序）：
+  AccessAckData(source=1, data=...)  → 时刻 5
+  AccessAckData(source=0, data=...)  → 时刻 4
+```
+
+**处理方法**：
+- Frontend/LSU 维护 pending 请求队列
+- 收到响应时，通过 source ID 查表匹配
+- 对于 Load：缓冲乱序响应，按 ROB 顺序提交
+- 对于 Store：通常不需要返回数据，可顺序处理
+
+## 背压传播
+
+```
+当 TileLinkMemory 无法立即响应时：
+  d_ready = 0
+    ↓
+  Frontend/LSU 停止发送新请求
+  a_valid = 0（或等待 a_ready）
+    ↓
+  Flow 自然停止，无需额外冲刷
+```
+
+---
+
+* 验证策略
+
+## 分层验证
+
+### 第 1 层：单元测试（每个模块）
+
+```
+TileLink 单元测试：
+  - 通道握手正确性
+  - 操作码编码正确性
+  - 参数字段合法性
+
+CLINT 单元测试：
+  - mtime 递增正确
+  - 定时器中断条件
+  - 软件中断置位/清零
+
+TileLink2AXI4 桥测试：
+  - 操作转换规则
+  - ID 映射一致性
+  - 乱序处理正确性
+```
+
+### 第 2 层：集成测试（模块间）
+
+```
+TileLink + TileLinkMemory：
+  - 读写功能
+  - 多访问并发
+  - 背压处理
+
+TileLink + CLINT：
+  - 寄存器读写
+  - 中断触发
+  - 中断清除
+```
+
+### 第 3 层：系统测试（全流程）
+
+```
+核心 + SoC：
+  - rv64ui-p 基线验证（47/53）
+  - 中断处理程序
+  - 定时器应用
+```
+
+## 验证清单
+
+| 项目 | 检查点 | 预期结果 |
+|------|--------|---------|
+| TileLink 通道 | 握手时序 | ✓ 无死锁 |
+| 操作码 | 编码无冲突 | ✓ 完整覆盖 |
+| 地址解码 | CLINT 地址范围 | ✓ 正确映射 |
+| 中断 | 定时器中断 | ✓ 按时触发 |
+| 中断 | 软件中断 | ✓ 软件可控制 |
+| 基线 | rv64ui-p | ✓ 47/53 通过 |
+
+---
+
+* 实现依赖关系
+
+## 模块依赖图
+
+```
+TileLink-UL 规范 (tilelink-spec-complete.org)
+  ↑
+  ├── MyCoreTop 接口改造
+  │   ├── Frontend 改造
+  │   └── LSU 改造
+  │
+  ├── TileLinkMemory
+  │
+  ├── CLINT (clint-design.org)
+  │   ├── CSR 文件接口
+  │   └── 中断信号
+  │
+  └── TileLink2AXI4 桥 (tilelink2axi4-bridge-design.org)
+      ├── 操作转换规则
+      └── ID 映射管理
+```
+
+## 实施步骤顺序
+
+1. **TileLink 规范** ← 所有模块的基础
+   - 类型定义、操作码、协议规则
+   - 预计 1 步骤（2-3 天代码）
+
+2. **TileLink 实现** ← 核心模块
+   - Chisel 编码、单元测试
+   - 预计 1 步骤（3-4 天代码）
+
+3. **核心接口改造** ← 并行可行
+   - Frontend 改造（1 天代码）
+   - LSU 改造（1 天代码）
+   - 顶层连线（1 天代码）
+
+4. **TestHarness 改造** ← 依赖模块 1-3
+   - TileLinkMemory 实现
+   - 后门加载适配
+   - 预计 1 步骤（1-2 天代码）
+
+5. **TileLink2AXI4 桥** ← 可并行
+   - 转换逻辑
+   - ID 映射
+   - 预计 1 步骤（3-5 天代码）
+
+6. **CLINT 集成** ← 依赖模块 1, 4, 5
+   - CLINT 实现
+   - CSR 接口
+   - 中断连线
+   - 预计 1 步骤（4-5 天代码）
+
+---
+
+* 文档使用指南
+
+## 阅读路径
+
+**系统设计者**（想理解整体架构）：
+1. 本文档（整体架构）
+2. `tilelink-spec-complete.org`（协议）
+3. `clint-design.org`（中断）
+
+**RTL 编码者**（实现 Chisel 代码）：
+1. `tilelink-spec-complete.org`（通道/操作码定义）
+2. `clint-design.org`（寄存器定义）
+3. `tilelink2axi4-bridge-design.org`（转换规则）
+4. `stage2-tilelink-detailed-plan.org`（代码框架）
+
+**验证工程师**（写测试和断言）：
+1. 本文档（验证策略）
+2. `tilelink-spec-complete.org`（协议规则）
+3. `clint-design.org`（测试用例）
+4. `tilelink2axi4-bridge-design.org`（桥测试）
+
+**系统集成者**（连接各模块）：
+1. 本文档（系统框图）
+2. 各模块接口定义
+3. `stage2-tilelink-detailed-plan.org`（集成步骤）
+
+---
+
+* 风险与缓解
+
+| 风险 | 影响 | 缓解措施 |
+|------|------|---------|
+| TileLink 规范有 bug | 所有模块都受影响 | 详细审查，参考 spec |
+| 乱序响应处理失败 | Load 结果错误 | 完整的测试用例 |
+| CLINT 中断延迟过长 | 应用响应性差 | 时序仿真和分析 |
+| 总线背压处理不当 | 流水线死锁 | 形式化验证或详细模拟 |
+| rv64ui-p 基线退化 | 功能回归 | 每步都验证基线 |
+
+---
+
+* 后续扩展点
+
+## 升级到 TL-C（一致性）
+
+```
+当前（阶段 2）：UL 层，无一致性
+  │
+  ├─ 新增 Acquire/Release 操作
+  ├─ 新增 Probe 机制
+  ├─ 新增 Channel E（确认）
+  │
+  v
+升级（阶段 4）：C 层，支持缓存一致性
+```
+
+## 升级到多主人
+
+```
+当前（阶段 2）：单 Master，单 Slave
+  │
+  ├─ 多 Master（双核）
+  ├─ 仲裁逻辑
+  ├─ 多 ID 域
+  │
+  v
+升级（阶段 6）：Broadcast Hub
+```
+
+## 升级到 DDR 控制器
+
+```
+当前（阶段 2）：模拟 BRAM
+  │
+  ├─ 真实 DDR 时序模型
+  ├─ Burst 支持（多拍访问）
+  ├─ 数据宽度转换
+  │
+  v
+升级（阶段 4-5）：DDR 集成
+```
+
+---
+
+* 总结
+
+## 文档完成状态
+
+✅ **已完成的设计文档**：
+
+1. `tilelink-spec-complete.org`
+   - 完整的 TileLink-UL 规范
+   - 通道定义、操作码、协议规则
+   - 时序图示例
+
+2. `tilelink2axi4-bridge-design.org`
+   - 完整的转换规则
+   - 乱序处理设计
+   - 验证检查清单
+
+3. `clint-design.org`
+   - 完整的 CLINT 功能设计
+   - 寄存器定义和地址映射
+   - 中断处理流程
+
+4. 本文档
+   - 系统架构和集成指导
+   - 验证策略和风险分析
+   - 后续扩展规划
+
+## 设计深度
+
+- ✅ 功能规范：完整定义
+- ✅ 时序特性：清晰描述
+- ✅ 接口定义：Chisel 兼容
+- ✅ 验证方案：分层测试
+- ✅ 扩展路径：为后续升级预留
+
+## 下一步
+
+这份完整的文档集为实际代码编写奠定了基础。建议：
+
+1. **审视文档**：确保没有遗漏的细节或矛盾之处
+2. **确认参数**：CLINT 基地址、mtime 频率、ID 位宽等
+3. **启动代码实现**：按 `stage2-tilelink-detailed-plan.org` 的 6 个子步骤进行
+
+---
+

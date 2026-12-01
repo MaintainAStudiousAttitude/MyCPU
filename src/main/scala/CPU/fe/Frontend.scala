@@ -6,8 +6,17 @@ import chisel3.dontTouch
 
 import MyCPU.common._
 
-class FrontEndIO(implicit p: CoreParams) extends Bundle {
-    val imem = new SimpleMemIO
+// One in-flight fetch request: what the response has to be paired with
+class FetchTag(implicit p: CoreParams) extends Bundle {
+    val pc = UInt(p.xLen.W)
+    val pred_taken = Bool()
+    val pred_target = UInt(p.xLen.W)
+    val pred_slot = Bool()
+    val kill = Bool()  // set by a redirect: the response is consumed but dropped
+}
+
+class FrontEndIO(implicit p: CoreParams, tlp: TileLinkParams) extends Bundle {
+    val imem = new TileLinkC
 
     val fetch_packet = Decoupled(Vec(p.decodeWidth, new FetchPacket))
 
@@ -18,7 +27,7 @@ class FrontEndIO(implicit p: CoreParams) extends Bundle {
 
 }
 
-class FrontEnd(implicit p: CoreParams)
+class FrontEnd(inflight: Int = 4)(implicit p: CoreParams, tlp: TileLinkParams)
     extends Module
     with MyCPU.common.constants.ScalaOpConsts
     with MyCPU.common.constants.RISCVConsts {
@@ -54,13 +63,28 @@ class FrontEnd(implicit p: CoreParams)
     val pred_target = btb_target(fetch_idx)
     val pred_slot = btb_slot(fetch_idx)
 
-    val if2_valid = RegInit(false.B)
+    require(isPow2(inflight) && inflight >= 2, "inflight must be a power of 2")
+    val tagBits = log2Ceil(inflight)
 
-    // IF2 holds a packet whose request is already issued and will enqueue next cycle,
-    // so count it against the queue capacity before issuing another request.
-    val fq_has_room = (fq.io.count +& if2_valid) < fqEntries.U
-    val if1_ready = fq_has_room && io.imem.req.ready
-    val if1_fire = if1_ready && !io.redirect_valid
+    val mgr = Module(new TileLinkManager(tagBits))
+    io.imem <> mgr.io.tl
+
+    // In-flight fetch table used as a FIFO: imem responses are assumed to return in order (checked by an assert)
+    val tbl = Reg(Vec(inflight, new FetchTag))
+    val enq_ptr = RegInit(0.U(tagBits.W))
+    val deq_ptr = RegInit(0.U(tagBits.W))
+    val inflight_cnt = RegInit(0.U(log2Ceil(inflight + 1).W))
+
+    // Requests in flight (including ones killed by a redirect) count against the queue capacity,
+    // so every response can be enqueued and resp.ready can stay high.
+    val fq_has_room = (fq.io.count +& inflight_cnt) < fqEntries.U
+    // A one-entry flow queue sits in front of the manager: req.valid is raised from our own state only (it never
+    // waits for downstream ready), and a request that is not accepted yet is held stable (address, tag) even if a
+    // redirect changes pc_reg. A held request still goes out after a redirect; its table entry is killed, so the
+    // response is dropped. The queue is not reset on redirect for that reason.
+    val reqq = Module(new Queue(new TLMgrReq(tagBits), 1, flow = true))
+    val if1_valid = fq_has_room && (inflight_cnt < inflight.U) && !io.redirect_valid
+    val if1_fire = reqq.io.enq.fire
 
     when(io.bpu_update.valid)
     {
@@ -76,11 +100,15 @@ class FrontEnd(implicit p: CoreParams)
         btb_slot(up_idx) := up_pc(2)
     }
 
-    io.imem.req.valid := if1_fire
-    io.imem.req.bits.addr := pc_reg & (~7.U(p.xLen.W))
-    io.imem.req.bits.cmd := MC_R.U // 假设你的常数里读命令叫这个
-    io.imem.req.bits.size := MT_D.U // 64-bit Word
-    io.imem.req.bits.data := 0.U
+    reqq.io.enq.valid := if1_valid
+    reqq.io.enq.bits.opcode := TLOpcodeA.Get
+    reqq.io.enq.bits.param := 0.U
+    reqq.io.enq.bits.size := 3.U  // 8 bytes
+    reqq.io.enq.bits.address := pc_reg & (~7.U(p.xLen.W))
+    reqq.io.enq.bits.mask := Fill(tlp.maskBitsCalc, 1.U)
+    reqq.io.enq.bits.data := 0.U
+    reqq.io.enq.bits.tag := enq_ptr
+    mgr.io.req <> reqq.io.deq
 
     when(io.redirect_valid) {
         pc_reg := io.redirect_pc // 优先级最高：后端纠错打断
@@ -90,22 +118,43 @@ class FrontEnd(implicit p: CoreParams)
         pc_reg := (pc_reg & (~7.U(p.xLen.W))) + 8.U // 正常顺序取指
     }
 
-    val if2_pc_reg = RegEnable(pc_reg, if1_fire)
-    if2_valid := if1_fire
+    // Record the request in the in-flight table
+    when(if1_fire) {
+        tbl(enq_ptr).pc := pc_reg
+        tbl(enq_ptr).pred_taken := btb_hit
+        tbl(enq_ptr).pred_target := pred_target
+        tbl(enq_ptr).pred_slot := pred_slot
+        tbl(enq_ptr).kill := false.B
+        enq_ptr := enq_ptr + 1.U
+    }
+    // A redirect invalidates every request already in flight: responses are still consumed, but dropped
+    // (no request is issued in a redirect cycle, so this never collides with the write above)
+    when(io.redirect_valid) {
+        for (i <- 0 until inflight) { tbl(i).kill := true.B }
+    }
 
-    val if2_pred_taken = RegEnable(btb_hit, false.B, if1_fire)
-    val if2_pred_target = RegEnable(pred_target, 0.U, if1_fire)
-    val if2_pred_slot = RegEnable(pred_slot, false.B, if1_fire)
+    val resp = mgr.io.resp
+    resp.ready := true.B
+    val head = tbl(deq_ptr)
+    val if2_pc_reg = head.pc
+    val if2_pred_taken = head.pred_taken
+    val if2_pred_target = head.pred_target
+    val if2_pred_slot = head.pred_slot
+    val resp_killed = head.kill || io.redirect_valid
 
-    val flush_in_flight = RegNext(io.redirect_valid, false.B) || io.redirect_valid
+    when(resp.fire) { deq_ptr := deq_ptr + 1.U }
+    inflight_cnt := inflight_cnt + if1_fire.asUInt - resp.fire.asUInt
 
-    val inst0 = io.imem.resp.bits.data(31, 0)
-    val inst1 = io.imem.resp.bits.data(63, 32)
+    assert(!resp.valid || resp.bits.tag === deq_ptr, "imem response out of order")
+    assert(!(resp.valid && resp.bits.denied && !resp_killed), "imem access denied")
+
+    val inst0 = resp.bits.data(31, 0)
+    val inst1 = resp.bits.data(63, 32)
 
     val is_unaligned = if2_pc_reg(2)
     val inst0_valid = !is_unaligned
 
-    fq.io.enq.valid := if2_valid && io.imem.resp.valid && !flush_in_flight
+    fq.io.enq.valid := resp.valid && !resp_killed && !resp.bits.denied
 
     val enq_drop = fq.io.enq.valid && !fq.io.enq.ready
     when(enq_drop) {
@@ -154,10 +203,10 @@ class FrontEnd(implicit p: CoreParams)
         )
 
     }
-    when(if2_valid && !fq.io.enq.valid) {
+    when(resp.fire && !fq.io.enq.valid) {
 
         printf(
-          p"[IF2-LOST] cyc=$cyc pc=0x${Hexadecimal(if2_pc_reg)} resp_valid=${io.imem.resp.valid} flush_in_flight=$flush_in_flight\n"
+          p"[IF2-LOST] cyc=$cyc pc=0x${Hexadecimal(if2_pc_reg)} killed=$resp_killed\n"
         )
 
     }

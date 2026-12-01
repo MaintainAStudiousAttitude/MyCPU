@@ -37,7 +37,7 @@ class StoreBufferEntry(implicit p: CoreParams)
 extends Bundle {
   val addr = UInt(p.xLen.W)
   val data = UInt(p.xLen.W)
-  val size = UInt(2.W)
+  val size = UInt(3.W)  // MT_D = 4 does not fit in 2 bits
 }
 
 class LSU_Unit(implicit p: CoreParams) 
@@ -66,7 +66,7 @@ with MyCPU.common.constants.RISCVConsts
   // =========================================================
   val sb_addr = Reg(Vec(p.numRobEntries, UInt(p.xLen.W)))
   val sb_data = Reg(Vec(p.numRobEntries, UInt(p.xLen.W)))
-  val sb_size = Reg(Vec(p.numRobEntries, UInt(2.W)))
+  val sb_size = Reg(Vec(p.numRobEntries, UInt(3.W)))
   val sb_valid = RegInit(VecInit(Seq.fill(p.numRobEntries)(false.B)))
 
   def isYounger(my_idx: UInt, target_idx: UInt, head: UInt): Bool = {

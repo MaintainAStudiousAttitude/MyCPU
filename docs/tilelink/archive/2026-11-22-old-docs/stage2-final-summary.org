@@ -1,0 +1,282 @@
+#+TITLE: 阶段 2 最终交付总结
+#+DATE: 2026-11-22
+#+STARTUP: overview
+
+* 交付清单
+
+## 文档整理完成
+
+✅ **完成**：
+- 保留 5 份核心文档（增加 2 份新文档）
+- 归档 3 份历史文档到 `docs/archive/stage2-2026-11-22/`
+- 删除 1 份冗余文档
+
+**阶段 2 活跃文档**：
+
+| 文档 | 用途 | 状态 |
+|------|------|------|
+| tilelink-spec-complete.org | TL-UH 完整规范 | ✓ 核心 |
+| tilelink2axi4-bridge-design.org | 协议桥设计 | ✓ 核心 |
+| clint-design.org | CLINT 中断 | ✓ 核心 |
+| stage2-integration-guide.org | 集成指南 | ✓ 核心 |
+| stage2-tilelink-detailed-plan.org | 实施计划 | ✓ 实施指南 |
+| stage2-final-design-tlc-uh.org | **最终设计** | ✅ 新增 |
+| stage2-cleanup-and-new-design.org | **整理方案** | ✅ 新增 |
+
+**归档文档**：
+- `archive/stage2-2026-11-22/stage2-diplomacy-feasibility-reeval.org`
+- `archive/stage2-2026-11-22/stage2-tilelink-verification-report.org`
+- `archive/stage2-2026-11-22/stage2-delivery-summary.org`
+- `archive/stage2-2026-11-22/tilelink-reference-impl.scala`（已移至此）
+
+---
+
+## 最终设计方案
+
+✅ **方案**：TL-C 接口 + TL-UH 实现
+
+### 核心特性
+
+```
+接口层：TL-C 完整定义
+  ├─ Channel A：所有操作码（Get、Put、Arithmetic、Logical、Acquire、Intent）
+  ├─ Channel D：所有操作码（AccessAck、AccessAckData、Grant、Probe、Release）
+  └─ Channel E：完整定义
+
+实现层：TL-UH 语义（单核子集）
+  ├─ ✓ 实现：Get、Put*、Arithmetic、Logical
+  ├─ ⊗ 不实现：Acquire*、Release、Probe（返回 denied）
+  ├─ ⊗ 忽略字段：grow、shrink、prune
+  └─ → 预留：一致性功能（阶段 6）
+
+无转换层：直接映射，无中间冗余
+```
+
+### 优势
+
+| 对比 | 纯 TL-UL | TL-C/UH | TL-C 完整 |
+|------|---------|---------|---------|
+| 阶段 2 工作量 | 12-18 天 | 12-18 天 | 30+ 天 |
+| 总成本（2+6） | ~30-35 天 | ~20-25 天 | ~35-45 天 |
+| 转换层 | - | 无 | - |
+| 生态兼容 | 低 | 高 | 高 |
+| 升级成本 | 高 | 低 | 低 |
+
+### 升级路径
+
+```
+阶段 2（单核）：
+  接口：TL-C
+  实现：UH 语义
+  ├─ ✓ Get、Put*、Arithmetic、Logical
+  └─ ⊗ 一致性操作
+
+                    ↓（阶段 6）
+
+阶段 6（双核）：
+  接口：TL-C（无变化）
+  实现：完整 TL-C 语义
+  ├─ ✓ Get、Put*、Arithmetic、Logical（保持）
+  ├─ ✓ Acquire*、Release、Probe（新增）
+  └─ ✓ 权限管理、一致性检查（新增）
+
+关键：MyCoreTop 接口不变，只是后端实现扩充
+```
+
+---
+
+* 实施指南
+
+## 新增设计文档
+
+### `stage2-final-design-tlc-uh.org`
+
+**内容**：
+- TL-C 完整接口定义（所有字段、操作码）
+- TL-UH 子集实现说明
+- 实现矩阵（✓ vs ⊗ vs →）
+- 协议规则（实现 vs 未实现）
+- 升级路径（阶段 2 → 6）
+
+**用途**：
+- RTL 编码者：参考实现细节
+- 系统架构师：理解接口设计
+
+### `stage2-cleanup-and-new-design.org`
+
+**内容**：
+- 文档整理方案
+- 三种方案对比（UL vs C/UH vs 完整 C）
+- 设计决策和理由
+- 转换层优/劣分析
+
+**用途**：
+- 项目管理者：理解为什么选择这个方案
+- 决策者：后续评审参考
+
+## 实施计划（12-18 天）
+
+```
+步骤          工作量    输入           输出
+─────────────────────────────────────────────
+2.1b-1  TL-C 规范    2-3 天   设计文档    规范文档
+2.1b-2  TL-UH 规范   2-3 天   设计文档    实现规范
+2.1b-3  TL-C 编码    2-3 天   规范        Chisel 代码
+2.1b-4  核心改造     2-3 天   规范        Frontend/LSU
+2.1b-5  测试框架     1-2 天   规范        TestHarness
+2.1b-6  AXI4 桥      3-5 天   规范        转换器
+2.1b-7  CLINT        4-5 天   规范        中断控制器
+─────────────────────────────────────────────
+总计                12-18 天
+```
+
+---
+
+* 文档阅读指南
+
+## 按角色查找
+
+### 系统架构师
+1. `stage2-final-design-tlc-uh.org` - 整体设计
+2. `stage2-integration-guide.org` - 系统集成
+3. 相关 RISC-V 规范文档
+
+### RTL 编码者
+1. `stage2-final-design-tlc-uh.org` - 实现细节
+2. `tilelink-spec-complete.org` - TL-UH 规范
+3. `clint-design.org` - 寄存器定义
+4. `tilelink2axi4-bridge-design.org` - 桥设计
+
+### 验证工程师
+1. `stage2-integration-guide.org` - 验证策略
+2. `tilelink-spec-complete.org` - 测试场景
+3. `clint-design.org` - CLINT 测试用例
+4. `tilelink2axi4-bridge-design.org` - 桥测试
+
+### 系统集成者
+1. `stage2-integration-guide.org` - 系统框图
+2. 各模块的接口定义
+3. `stage2-tilelink-detailed-plan.org` - 集成步骤
+
+---
+
+* 关键决策回顾
+
+## 决策 1：文档整理 ✅
+
+```
+现状：9 份文档，~103 页
+  ↓
+优化：5 份核心 + 2 份新增 + 3 份归档
+  ↓
+结果：活跃文档 7 份，核心清晰，易维护
+```
+
+## 决策 2：设计方案 ✅
+
+```
+对比方案：
+  - 纯 TL-UL：简单，但阶段 6 需大改
+  - TL-C + 转换器：复杂，有冗余
+  - TL-C/UH（本方案）✅：优雅，无转换层，升级平滑
+
+选择理由：
+  - 接口清晰（TL-C 规范）
+  - 实现简洁（无转换层）
+  - 升级最平滑（阶段 6 无需改核心）
+  - 总成本最低（12-18 天，同原计划）
+```
+
+## 决策 3：悬置策略 ✅
+
+```
+不支持的功能：
+  - Acquire/Release/Probe（一致性操作）
+  - grow/shrink/prune（权限转移）
+
+处理方式：
+  - 返回 denied（告诉客户端不支持）
+  - 文档清晰标注（✓ vs ⊗ vs →）
+  - 升级路径明确（阶段 6 实现）
+```
+
+---
+
+* 预期成果
+
+## 阶段 2 完成后
+
+**核心功能**：
+- ✓ 完整 TL-C 接口定义
+- ✓ TL-UH 语义完整实现
+- ✓ CLINT 中断控制器
+- ✓ TileLink2AXI4 桥
+- ✓ rv64ui-p 47/53 通过
+
+**文档**：
+- ✓ TL-C 完整规范
+- ✓ TL-UH 实现指南
+- ✓ 整体集成指南
+- ✓ 升级路径清晰
+
+**代码**：
+- ✓ MyCoreTop 接口升级
+- ✓ Frontend/LSU 适配
+- ✓ TestHarness 更新
+- ✓ CLINT 实现
+- ✓ 桥实现
+
+## 阶段 6 准备
+
+**无需改动**：
+- ✗ MyCoreTop 接口（已经是 TL-C）
+- ✗ Frontend/LSU（已经是 TL-C）
+
+**只需扩充**：
+- ✓ 一致性功能（Acquire/Release/Probe）
+- ✓ 权限管理（grow/shrink）
+- ✓ Broadcast Hub
+
+**预期省时**：
+- 5-7 天（无需重做核心接口）
+
+---
+
+* 下一步
+
+## 准备进入代码实现阶段
+
+**前置工作**：
+- [ ] 确认 TL-C 规范理解无误
+- [ ] 确认参数配置（CLINT 基地址、mtime 频率等）
+- [ ] 准备开发环境（Mill + Chisel 7.16.0）
+
+**实施阶段**：
+- 按 `stage2-tilelink-detailed-plan.org` 的 7 个子步骤进行
+- 每步完成后编译验证
+- 最终验证 rv64ui-p 基线
+
+**预期周期**：
+- 12-18 个工作日（2-3 周）
+
+---
+
+* 总结
+
+✅ **文档整理**：完成（活跃文档 7 份 + 归档 3 份）
+
+✅ **设计方案**：确定（TL-C 接口 + TL-UH 实现）
+
+✅ **设计优雅**：
+- 接口完整（TL-C 规范）
+- 实现简洁（无转换层）
+- 升级平滑（阶段 6 无需改核心）
+- 成本最优（12-18 天）
+
+✅ **文档齐全**：
+- 新增 2 份关键设计文档
+- 保留 5 份核心设计文档
+- 归档 3 份历史文档
+
+**阶段 2 文档和设计工作完成！准备进入代码实现。**
+

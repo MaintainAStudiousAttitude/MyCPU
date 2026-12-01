@@ -51,6 +51,10 @@ class RobIO(implicit p: CoreParams) extends Bundle {
     val exc_redirect_pc    = Output(UInt(p.xLen.W))
     val exc_info           = Output(new ExcInfo)
 
+    // 中断: 来自 CSR 文件, ROB 在提交点接受 (队头指令不提交, mepc = 队头 PC)
+    val irq_pending        = Input(Bool())
+    val irq_cause          = Input(UInt(p.xLen.W))
+
     val debug_commit = Output(Vec(p.decodeWidth, new CommitDebug))
 
     // test
@@ -140,20 +144,15 @@ class Rob(implicit p: CoreParams)
     val is_walking = (state === s_walk)
     val walk_idx = walk_ptr(ptrWidth - 2, 0)
 
-    when(io.br_res.valid && io.br_res.bits.mispredicted) {
-        when(state === s_normal || is_older) {
-            state := s_walk
-            target_ptr := incoming_ptr
-            walk_ptr := tail - 1.U
-        }
-    }
-
-    io.rbk_active := is_walking
-    io.rbk_valid := is_walking && rob_rf_wen(walk_idx) && (walk_ptr =/= target_ptr)
-    io.rbk_l_rd := rob_l_rd(walk_idx)
-    io.rbk_p_rd := rob_p_rd(walk_idx)
-    io.rbk_stale_p_rd := rob_stale_p_rd(walk_idx)
-
+    // 中断回滚期间 (含 exc_redirect 拍) 忽略分支误预测: 中断的 target_ptr = head-1, 年龄回绕成最大值,
+    // 否则任何误预测分支都会被当成更老而改走回滚目标, 使队头到该分支之间的指令不被回滚却又从 mepc 重执行
+    val irq_redirect = RegInit(false.B)   // 当前 exc_redirect 是中断引起的: 该拍不提交队头
+    // 思路 (IMEM_STALL=8 下 rv64ui-p-addi 挂死的根因): 回滚推进/完成块必须放在 br_res 块之前。
+    // Chisel 里后写的赋值覆盖先写的。若回滚最后一拍 (walk_ptr === target_ptr) 同拍到达一个更老的误预测,
+    // 原顺序下 br_res 块写的 state := s_walk / target_ptr / walk_ptr 会被完成块的 state := s_normal 覆盖,
+    // 这次误预测在 ROB 里丢失: issue queue 已按它杀掉更年轻的项, 前端也已重定向, 但 ROB 里这些项没被回滚,
+    // 一直 busy 且永远不会写回, 头部卡死。现在先放推进/完成块, br_res 块在后, 靠 last-connect 取得优先级,
+    // 回滚会以新目标从 tail-1 重新走 (已回滚的项重走, 幂等性靠 rbk_valid 要求 rob_busy: is_rbk_clear 只清 busy 不清 rf_wen)。
     when(is_walking) {
         when(walk_ptr === target_ptr) {
             state := s_normal
@@ -162,6 +161,24 @@ class Rob(implicit p: CoreParams)
             walk_ptr := walk_ptr - 1.U
         }
     }
+
+    when(io.br_res.valid && io.br_res.bits.mispredicted && !irq_redirect) {
+        when(state === s_normal || is_older) {
+            state := s_walk
+            target_ptr := incoming_ptr
+            walk_ptr := tail - 1.U
+        }
+    }
+
+    io.rbk_active := is_walking
+    // 思路: 加 rob_busy 条件使重走幂等。回滚被更老的误预测打断后会从 tail-1 重新走, 已回滚的项 busy 已被
+    // is_rbk_clear 清掉, 若只看 rf_wen 会把它们的 p_rd/stale_p_rd 再还给 rename 一次 (空闲表重复释放, RAT 错乱)。
+    io.rbk_valid := is_walking && rob_busy(walk_idx) && rob_rf_wen(walk_idx) && (walk_ptr =/= target_ptr)
+    io.rbk_l_rd := rob_l_rd(walk_idx)
+    io.rbk_p_rd := rob_p_rd(walk_idx)
+    io.rbk_stale_p_rd := rob_stale_p_rd(walk_idx)
+
+    // (回滚推进/完成块已上移到 br_res 块之前, 原因见 br_res 块上方的注释)
 
     // =========================================================
     // 提前计算 Commit 数量，打通读写竞争的壁垒！
@@ -181,7 +198,7 @@ class Rob(implicit p: CoreParams)
 
     val can_commit_0 = u0_busy && u0_complete
     // CSR 必须单独占 slot 0 提交: 前一条是 CSR 或后一条是 CSR 时都不双提交
-    val can_commit_1 = can_commit_0 && !u0_exc && !u0_is_csr && u1_busy && u1_complete && !u1_is_csr
+    val can_commit_1 = can_commit_0 && !u0_exc && !u0_is_csr && u1_busy && u1_complete && !u1_exc && !u1_is_csr
 
     // csr_fire: 包括 CSR 指令和 fence.i
     // fence.i 需要等 committed store queue 排空后才能提交并冲刷前端
@@ -209,6 +226,11 @@ class Rob(implicit p: CoreParams)
     val exc_redirect = RegInit(false.B)
     val exc_redirect_pc_reg = Reg(UInt(p.xLen.W))
 
+    // 中断在提交点接受: 队头已完成且不带异常、不是 CSR 指令 (CSR 先执行, 下一条再接受), 且不在回滚/重定向拍
+    // 与同步异常的区别: 队头指令不提交, 回滚目标取 head-1 使队头也被回滚, 结束时 tail = head
+    val irq_at_head  = io.irq_pending && can_commit_0 && rob_inst_valid(head_0) && !u0_exc && !u0_is_csr &&
+                       !is_walking && !exc_redirect && state === s_normal
+
     // 异常触发回滚 (优先级: 最低, 会被 csr_fire 和 br_res 覆盖)
     when(exc_at_head && state === s_normal) {
         state := s_walk
@@ -221,6 +243,17 @@ class Rob(implicit p: CoreParams)
     // exc_redirect 只保持一拍 (回滚期间清除)
     when(exc_redirect && state === s_normal) {
         exc_redirect := false.B
+        irq_redirect := false.B
+    }
+
+    // 中断触发回滚: irq_at_head 排除了 exc_redirect 拍, 与上面的清除不冲突
+    when(irq_at_head) {
+        state := s_walk
+        target_ptr := head - 1.U     // 队头也要回滚
+        walk_ptr := tail - 1.U
+        exc_redirect := true.B
+        exc_redirect_pc_reg := io.csr_mtvec
+        irq_redirect := true.B
     }
 
     io.exc_redirect_valid := exc_redirect
@@ -241,8 +274,14 @@ class Rob(implicit p: CoreParams)
     when(is_walking) {
         commit_count := 0.U
     }.elsewhen(exc_redirect) {
-        // 异常指令在回滚完成后提交 (exc_redirect 保持一拍)
-        commit_count := 1.U
+        // 异常指令在回滚完成后提交 (exc_redirect 保持一拍); 中断时队头已被回滚, 不提交
+        commit_count := Mux(irq_redirect, 0.U, 1.U)
+    }.elsewhen(exc_at_head) {
+        // 触发拍: 异常指令不在此拍提交, 留到 exc_redirect 拍提交一次, 避免双提交使 head 越过 tail
+        commit_count := 0.U
+    }.elsewhen(irq_at_head) {
+        // 中断触发拍: 队头不提交
+        commit_count := 0.U
     }.elsewhen(can_commit_1) {
         commit_count := 2.U
     }.elsewhen(can_commit_0) {
@@ -262,7 +301,12 @@ class Rob(implicit p: CoreParams)
     // 根据扣减后的真实空间判断是否能进 2 条指令
     val has_space = effective_count <= (p.numRobEntries.U - 2.U)
 
-    io.enq.ready := has_space && !is_walking && !csr_fire
+    // irq_at_head: 触发拍同样不能分配, 否则这一拍进来的指令落在 walk_ptr 起点之外, 不会被回滚
+    // 思路 (IMEM_STALL=8 下 ExcRollbackSpec illegal/ebreak nops=1 挂死的根因): 同步异常触发拍 (exc_at_head) 也必须堵 dispatch。
+    // 触发拍 is_walking 仍为 0, 若这一拍 enq 一个包, 它落在 tail/tail+1, 而回滚从触发时的 tail-1 出发不含它们;
+    // 随后回滚完成 tail := target_ptr + 1 把它们从 ROB 丢掉, head 却会越过 tail (head=8 tail=7), 指针错乱后挂死。
+    // 与中断的 irq_at_head 是同一个窗口。
+    io.enq.ready := has_space && !is_walking && !csr_fire && !irq_at_head && !exc_at_head
     val do_alloc = io.enq.valid && io.enq.ready
     val alloc_count = Mux(do_alloc, 2.U, 0.U)
 
@@ -490,8 +534,11 @@ class Rob(implicit p: CoreParams)
     // [NEW] 异常信息输出 (现在 rob_pc 已初始化)
     // ebreak 特殊处理: cause=3, 其他异常使用 rob_exc_cause 的值
     // mtval: 取指未对齐填目标地址、非法指令填指令本身、其他填 tval
-    exc_info_valid := exc_at_head && state === s_normal
-    exc_info_cause := Mux(ebreak_at_head, 3.U, rob_exc_cause(head_0))
+    // 中断: cause 来自 CSR (最高位为 1), mepc = 队头 PC (回滚后要重新执行的指令), mtval = 0
+    exc_info_valid := (exc_at_head && state === s_normal) || irq_at_head
+    exc_info_cause := Mux(irq_at_head, io.irq_cause, Mux(ebreak_at_head, 3.U, rob_exc_cause(head_0)))
     exc_info_pc := rob_pc(head_0)
-    exc_info_tval := rob_exc_tval(head_0)  // [NEW] 使用记录的 tval (取指未对齐地址或非法指令)
+    exc_info_tval := Mux(irq_at_head, 0.U, rob_exc_tval(head_0))  // 取指未对齐地址或非法指令本身
+
+
 }

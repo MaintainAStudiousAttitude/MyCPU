@@ -1,0 +1,167 @@
+#+TITLE: 重新评估：Rocket-chip / Diplomacy 可行性分析
+#+DATE: 2026-11-22
+#+STARTUP: overview
+
+* 核心发现
+
+** 版本不兼容是主要问题
+
+| 组件 | 我们的项目 | Rocket-chip | Diplomacy | 兼容性 |
+|------|-----------|------------|-----------|--------|
+| Scala | 2.13.18 | 2.13.12 | 2.13.16 | ✓ 相近 |
+| Chisel | 7.16.0 | 6.7.0 | 6.7.0 | ✗ 不兼容 |
+| 构建工具 | Mill 1.1.2 | Mill 0.11.x? | Mill 0.11.x? | 需验证 |
+
+** Rocket-chip 的集成方式
+
+rocket-chip **不是** 作为单一 Maven 依赖发布的。相反，它：
+
+1. 使用 Git 子模块管理所有依赖：
+   - `dependencies/chisel` → Chisel 仓库
+   - `dependencies/diplomacy` → Diplomacy 仓库
+   - `dependencies/cde` → CDE 仓库
+   - `dependencies/hardfloat` → Berkeley HardFloat 仓库
+
+2. 源码级构建：所有模块都作为源码编译
+
+3. 支持交叉编译：
+   - `"6.7.0"` - 使用 Maven 的 Chisel 6.7.0
+   - `"source"` - 从源码编译 Chisel（版本 99）
+
+* 两条可行的技术路线
+
+** 路线 A：使用 rocket-chip 的 Diplomacy（需升级 Chisel）
+
+#+begin_src
+你的项目: Chisel 7.16.0
+         ↓ 降级到
+Rocket-chip: Chisel 6.7.0 + Diplomacy (源码)
+         ↓
+获得完整的 TileLink + diplomacy 支持
+#+end_src
+
+**成本**：
+- 修改 build.mill：换成 Chisel 6.7.0
+- 添加 Git 子模块：rocket-chip、diplomacy、cde、chisel
+- 重新编译测试：验证 rv64ui-p 基线是否依然通过
+- 预期时间：1-2 天
+
+**收益**：
+- ✅ 完整的 TileLink 支持（成熟、经过验证）
+- ✅ Diplomacy 框架（自动处理地址映射、仲裁）
+- ✅ 社区维护（bug 少）
+- ✅ 易于后续与 Rocket core 集成
+
+**风险**：
+- ⚠️ Chisel 6.7.0 相比 7.16.0 是降级
+- ⚠️ 如果当前项目依赖 Chisel 7 的某些特性会失败
+- ⚠️ 需要验证与现有代码的兼容性
+
+** 路线 B：独立使用 Diplomacy 子集（无需降级）
+
+#+begin_src
+你的项目: Chisel 7.16.0（保持）
+         ↓
+从 diplomacy 仓库提取 TileLink 定义（向后兼容性检查）
+         ↓
+直接在项目中使用（如果 Diplomacy 6.7.0 能在 Chisel 7 下编译）
+#+end_src
+
+**成本**：
+- 验证 Diplomacy 6.7.0 与 Chisel 7.16.0 兼容性：1-2 小时
+- 如果兼容：提取相关代码到项目中：1-2 天
+- 如果不兼容：回到路线 A
+
+**收益**：
+- ✅ 保持当前 Chisel 版本
+- ✅ 获得成熟的 TileLink 实现
+- ✅ 不引入额外的子模块复杂性
+
+**风险**：
+- ⚠️ 版本间可能有微妙的不兼容
+- ⚠️ 提取代码时可能有隐含依赖
+
+** 路线 C：自实现 TileLink（之前的决策）
+
+原计划：由于无法通过 Maven 获得 rocket-chip，所以自实现。
+
+**现在知道**：rocket-chip 和 diplomacy 都可通过源码集成！
+
+* 决策框架
+
+** 推荐顺序（快速验证 → 选择最优路）
+
+| 步骤 | 操作 | 成本 | 目标 |
+|------|------|------|------|
+| 0 | 克隆 rocket-chip 到 dependencies/ | 1 小时 | 准备 |
+| 1 | 修改 build.mill：换成 Chisel 6.7.0 | 30 分钟 | 验证路线 A |
+| 2 | ./mill MyCPU.compile 尝试编译 | 5-10 分钟 | 看是否有不兼容 |
+| 3a | 如果成功 → 进入路线 A | 后续集成 | ✓ 使用 rocket-chip |
+| 3b | 如果失败 → 诊断错误信息 | 1-2 小时 | 决定是否路线 B/C |
+
+** 我的倾向
+
+**强烈建议选择路线 A**（使用 rocket-chip + Diplomacy 的完整版本）
+
+原因：
+1. ✅ Diplomacy 是 TileLink 的黄金标准实现
+2. ✅ 它已被 SiFive、Rocket、BOOM 等大型项目使用
+3. ✅ 社区维护 → 协议 bug 极少
+4. ✅ Chisel 6.7.0 → 7.16.0 只是版本号，不是大改
+5. ✅ 现在验证兼容性，远好于后续改造
+6. ✅ 如果成功，可直接 `import ...tilelink` 而无需自实现
+
+Chisel 版本降级的成本 **远低于** 自实现 TileLink 的成本。
+
+* 建议的第一步：快速验证
+
+我可以立即帮你做：
+
+1. **配置测试分支**
+   ```bash
+   git checkout -b stage2/diplomacy-eval
+   ```
+
+2. **添加 rocket-chip 子模块**
+   ```bash
+   git submodule add https://github.com/chipsalliance/rocket-chip.git dependencies/rocket-chip
+   git submodule update --init --recursive  # 下载所有子依赖
+   ```
+
+3. **修改 build.mill**
+   - 从 Chisel 7.16.0 → 6.7.0
+   - 导入 `$file.dependencies.rocket-chip.common`
+   - 配置 diplomacy 模块
+
+4. **尝试编译**
+   - `./mill MyCPU.compile`
+   - 记录错误信息
+
+5. **决策**
+   - 如果成功 → 进入完整集成
+   - 如果失败 → 分析并决定后续
+
+* 需要你的决策
+
+现在有三个选项：
+
+## 选项 1：立即验证路线 A（我推荐）
+- 我现在就帮你配置测试分支和编译验证
+- 预计 1-2 小时得出结论
+- 如果成功，可以直接用成熟的 TileLink 实现
+
+## 选项 2：先自实现 TileLink（之前的计划）
+- 保持当前 Chisel 7.16.0
+- 避免版本变更
+- 但需要 12-18 天的开发周期
+
+## 选项 3：混合方案
+- 先快速验证路线 A（1-2 小时）
+- 如果不行，再自实现
+- 这样最多损失 2 小时，但可能省下 2 周
+
+**我强烈推荐选项 1**。即使失败，我们也只是浪费 2 小时，获得了宝贵的兼容性数据。如果成功，我们节省 12-18 天的开发时间。
+
+---
+
+**你的决策是什么？我们立即开始验证吗？**

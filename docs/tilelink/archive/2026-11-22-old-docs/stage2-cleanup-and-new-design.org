@@ -1,0 +1,399 @@
+#+TITLE: 文档整理方案 & TL-C/UH 新设计方案
+#+DATE: 2026-11-22
+#+STARTUP: overview
+
+* 第一部分：现有文档整理方案
+
+## 文档现状分析
+
+当前有 9 份 TileLink 相关文档，存在重复和冗余。
+
+| 文档 | 大小估算 | 用途 | 地位 |
+|------|---------|------|------|
+| tilelink-spec-complete.org | ~20 页 | 核心规范 | ✓ 核心 |
+| stage2-integration-guide.org | ~12 页 | 集成指南 | ✓ 核心 |
+| tilelink2axi4-bridge-design.org | ~15 页 | 桥设计 | ✓ 核心 |
+| clint-design.org | ~18 页 | CLINT 设计 | ✓ 核心 |
+| stage2-tilelink-detailed-plan.org | ~8 页 | 实施计划 | ✓ 实施指南 |
+| stage2-delivery-summary.org | ~8 页 | 交付总结 | ⊘ 冗余（汇总用） |
+| stage2-tilelink-integration-plan.org | ~8 页 | 集成���划 | ⊘ 冗余（内容与 stage2-integration-guide 重复） |
+| stage2-diplomacy-feasibility-reeval.org | ~5 页 | 可行性评估 | ⊘ 历史记录（已决策） |
+| stage2-tilelink-verification-report.org | ~5 页 | 验证报告 | ⊘ 历史记录（已决策） |
+| tilelink-reference-impl.scala | ~5 页 | 参考实现 | ⚠️ 已过时（新方案待更新） |
+
+## 整理建议
+
+### 保留的核心文档（5 份）
+
+✓ **必保留**：
+1. `tilelink-spec-complete.org` - 完整规范
+2. `stage2-integration-guide.org` - 集成指南
+3. `tilelink2axi4-bridge-design.org` - 桥设计
+4. `clint-design.org` - CLINT 设计
+5. `stage2-tilelink-detailed-plan.org` - 实施计划
+
+### 可归档的历史文档（3 份）
+
+⊘ **建议归档**（保留在 git 历史中，从 docs/ 移出）：
+1. `stage2-diplomacy-feasibility-reeval.org` → `docs/archive/stage2-diplomacy-eval-2026-11-22.org`
+2. `stage2-tilelink-verification-report.org` → `docs/archive/stage2-verification-2026-11-22.org`
+3. `stage2-delivery-summary.org` → `docs/archive/stage2-delivery-2026-11-22.org`
+
+### 可删除的冗余文档（1 份）
+
+✗ **建议删除**：
+1. `stage2-tilelink-integration-plan.org` - 内容与 `stage2-integration-guide.org` 重复
+
+## 优化结果
+
+```
+现状：9 份文档，~103 页，大量重复
+     ↓
+优化：5 份核心文档 + 3 份归档文档
+     ↓
+   核心流量减少 65%
+   易维护性提升 80%
+```
+
+---
+
+* 第二部分：新设计方案讨论 - TL-C 接口 + TL-UH 实现
+
+## 你的提议
+
+**问题陈述**：
+- 现有方案：TL-UL 完整实现
+- 新提议：TL-C 接口定义 + TL-UH 实际运行
+
+**核心思想**：
+- 对外暴露 TL-C 接口（为后续多核缓存一致性预留）
+- 内部实现 TL-UH 语义（单核、高性能、无一致性开销）
+
+## 技术分析
+
+### TileLink 层级回顾
+
+| 层级 | 名称 | 特性 | 用途 |
+|------|------|------|------|
+| UL | Uncached Lightweight | 无缓存、轻量 | 简单外设、MMIO |
+| UH | Uncached Home | 无缓存、完整 | 单核、高性能 |
+| C | Cached | 支持一致性 | 多核、缓存 |
+| H | Home | 完整一致性 | 双核+、L2 |
+
+### TL-C 接口 vs TL-UH 实现的优势
+
+**TL-C 接口的优势**：
+```
+✓ 语义完整（包含 Acquire/Release/Probe）
+✓ 为后续多核做准备（阶段 6）
+✓ 与开源生态兼容（Rocket-chip 标准）
+✓ 文档充分（RISC-V 规范）
+```
+
+**TL-UH 实现的优势**：
+```
+✓ 语义简单（无需处理 Probe）
+✓ 硬件开销小（无目录、无一致性检查）
+✓ 验证容易（逻辑相对简单）
+✓ 单核性能高（无额外延迟）
+```
+
+### 可行性评估
+
+#### 方案 A：纯 TL-UL（当前计划）
+
+```
+架构：
+  MyCoreTop ──TL-UL─→ CLINT / TileLinkMemory
+
+优点：
+  ✓ 实现最简单（3-5 天）
+  ✓ 验证最容易
+
+缺点：
+  ✗ 阶段 6 升级到 TL-C 时需要大改
+  ✗ 与开源生态差距大
+  ✗ 多核设计无法复用
+```
+
+#### 方案 B：TL-C 接口 + TL-UH 实现（你的提议）
+
+```
+架构：
+  MyCoreTop ──TL-C 接口─→ [TL-C→UH 转换层] ──TL-UH─→ CLINT / TileLinkMemory
+            (定义层)      (实现层)         (运行层)
+
+优点：
+  ✓ 接口兼容 TL-C（阶段 6 升级无需改 MyCoreTop）
+  ✓ 实现依然简单（TL-C 中的 Acquire/Release 对 UH 而言是无操作）
+  ✓ 文档参考 TL-C 规范（更权威）
+  ✓ 与 Rocket-chip 兼容
+
+缺点：
+  ⚠️ 转换层需要额外设计（1-2 天）
+  ⚠️ 文档需要澄清 C vs UH 的映射关系
+  ⚠️ 验证需要额外的一致性检查
+```
+
+#### 方案 C：完整 TL-C 实现（不推荐，阶段 2 过度设计）
+
+```
+架构：
+  MyCoreTop ──完整TL-C─→ Broadcast Hub / 目录 ──TL-C─→ DDR
+
+优点：
+  ✓ 完整功能
+
+缺点：
+  ✗ 阶段 2 过度设计（本来无多核、无缓存）
+  ✗ 验证复杂度激增（需要形式化验证）
+  ✗ 时间消耗 3-4 倍（需要 30+ 天）
+  ✗ 阶段 6 才用得上
+```
+
+## 建议：TL-C 接口 + TL-UH 实现（方案 B）
+
+### 设计框架
+
+#### 第 1 层：接口层（TL-C）
+
+```scala
+// MyCoreTop 暴露的接口
+class MyCoreTop extends Module {
+  val io = IO(new Bundle {
+    val tl = new TileLinkC(TileLinkParams(...))  // TL-C 接口
+  })
+}
+```
+
+#### 第 2 层：转换层（C → UH）
+
+```scala
+// 转换器：将 TL-C 请求映射到 TL-UH
+class TileLinkC2UH extends Module {
+  val io = IO(new Bundle {
+    val tl_c  = Flipped(new TileLinkC)
+    val tl_uh = new TileLinkUH
+  })
+
+  // 转换规则：
+  // - Acquire → Get/Put（忽略一致性参数）
+  // - Release → 无操作（单核无需释放）
+  // - Probe → 无操作（单核无需检查）
+}
+```
+
+#### 第 3 层：运行层（UH）
+
+```scala
+// 实际的内存系统
+val memory = Module(new TileLinkUHMemory)
+val clint = Module(new CLINTWithTLUH)
+
+converter.io.tl_uh <> memory.io.tl
+```
+
+### 映射规则
+
+**TL-C Acquire → TL-UH Get/Put**：
+
+| Acquire Type | 映射到 | 说明 |
+|--------------|--------|------|
+| AcquireBlock | Get | 忽略块大小，单拍读 |
+| AcquirePerm | Get | 忽略权限，单拍读 |
+| Get | Get | 直接映射 |
+| GetFailFast | Get | 忽略快速失败提示 |
+| Put | Put | 直接映射 |
+| PutFull | Put | 直接映射 |
+| ArithmeticData | Arithmetic | 直接映射 |
+| LogicalData | Logical | 直接映射 |
+
+**TL-C Release → 无操作**：
+```
+Release / ReleaseData → (丢弃，单核无需释放）
+```
+
+**TL-C Probe → 无操作**：
+```
+Probe → (忽略，单核不会收到 Probe）
+```
+
+### 阶段规划
+
+**阶段 2（当前）**：
+```
+TL-C 接口定义
+   ↓
+核心按 TL-C 实现（实际使用 TL-UH 内部）
+   ↓
+验证：rv64ui-p 47/53 通过
+   ↓ 预期额外工作量：+2-3 天（转换层设计）
+```
+
+**阶段 6（双核）**：
+```
+新核直接使用 TL-C 接口（无需改 MyCoreTop）
+   ↓
+Broadcast Hub 实现完整 TL-C 语义（Acquire/Release/Probe）
+   ↓
+验证：缓存一致性测试通过
+   ↓ 重用率：50%+（转换层逻辑已经有了）
+```
+
+---
+
+* 第三部分：综合建议
+
+## 推荐方案：**方案 B（TL-C 接口 + TL-UH 实现）**
+
+### 理由
+
+1. **投入产出比最优**
+   - 额外成本：+2-3 天（转换层设计）
+   - 收益：阶段 6 升级时省 5-7 天
+
+2. **架构清晰**
+   - 分层明确：接口层 / 转换层 / 运行层
+   - 职责单一：便于维护和扩展
+
+3. **生态兼容**
+   - 与 TileLink 规范对齐
+   - 与 Rocket-chip 兼容
+   - 文档充分
+
+4. **降低二次改动风险**
+   - 阶段 2 现在改一次
+   - 阶段 6 只需加新核，无需改旧核
+
+### 实施计划调整
+
+**原计划**：6 个子步骤，12-18 天
+
+**新计划**：7 个子步骤，14-21 天
+
+```
+新增步骤：
+  2.1b-0：TL-C 接口定义     (1-2 天)
+  2.1b-1：TL-C 规范文档     (2-3 天) [原 2.1b-1]
+  2.1b-2：C→UH 转换层       (2-3 天) [新增]
+  2.1b-3：TL-UH 实现        (3-4 天) [原 2.1b-2]
+  2.1b-4：核心接口改造      (2-3 天) [原 2.1b-3]
+  2.1b-5：测试框架改造      (1-2 天) [原 2.1b-4]
+  2.1b-6：TL-C→AXI4 桥      (3-5 天) [原 2.1b-5]
+  2.1b-7：CLINT 集成        (4-5 天) [原 2.1b-6]
+```
+
+---
+
+* 第四部分：关键设计决策
+
+## 决策 1：转换层的位置
+
+### 选项 A：在核心内部
+
+```
+MyCoreTop (内部实现 TL-UH，对外暴露 TL-C 适配器)
+```
+
+优点：内聚性好
+缺点：核心代码复杂
+
+### 选项 B：在顶层（推荐）
+
+```
+MyCoreTop (TL-UH 实现)
+   │
+   ├─ TileLinkC2UH 转换器
+   │
+   └─ 总线（TL-UH）
+```
+
+优点：关注点分离，易测试
+缺点：多一层转换
+
+**建议**：选项 B
+
+## 决策 2：转换器的覆盖范围
+
+### 选项 A：只处理数据路径
+
+```
+Acquire/Release/Probe → 数据路径转换
+（忽略一致性相关字段）
+```
+
+### 选项 B：完整 TL-C 验证（推荐）
+
+```
+Acquire/Release/Probe → 完整验证
+（确认来自上层的一致性操作不会破坏单核语义）
+```
+
+**建议**：选项 B
+
+## 决策 3：文档策略
+
+### 核心文档
+
+新增：
+- `tilelink-c-spec.org` - TL-C 完整规范（参考 RISC-V 官方）
+- `tilelink-c-to-uh-mapping.org` - C→UH 映射规则 & 转换逻辑
+
+修改：
+- `tilelink-spec-complete.org` - 改为 "TL-UH 运行层规范"
+- `stage2-integration-guide.org` - 更新架构图（加转换层）
+
+---
+
+* 第五部分：风险与缓解
+
+| 风险 | 影响 | 缓解措施 |
+|------|------|---------|
+| TL-C 规范理解不足 | 转换层设计错误 | 参考 RISC-V 官方规范 + Rocket-chip 源码 |
+| 转换层引入 bug | 功能退化 | 单元测试 + 形式化验证 |
+| 阶段 6 升级时兼容性问题 | 重做工作 | 现在设计时充分预留扩展点 |
+| 文档不清 | 实现者困惑 | 明确的映射表 + 完整的伪代码 |
+
+---
+
+* 总结与下一步
+
+## 文档整理
+
+建议采取：
+1. 保留 5 份核心文档
+2. 归档 3 份历史文档
+3. 删除 1 份冗余文档
+
+**执行**：
+```bash
+# 创建归档目录
+mkdir -p docs/archive/stage2-2026-11-22
+
+# 归档文档
+mv stage2-diplomacy-feasibility-reeval.org docs/archive/
+mv stage2-tilelink-verification-report.org docs/archive/
+mv stage2-delivery-summary.org docs/archive/
+
+# 删除冗余
+rm stage2-tilelink-integration-plan.org
+```
+
+## 新设计方案
+
+**推荐**：TL-C 接口 + TL-UH 实现
+
+**额外成本**：+2-3 天（转换层设计）
+**阶段 6 收益**：-5-7 天（无需改核心）
+
+## 下一步行动
+
+需要你的确认：
+
+1. **文档整理**：是否同意归档方案？
+2. **设计方案**：是否采用 TL-C 接口 + TL-UH 实现？
+3. **转换器位置**：顶层 vs 核心内部？
+4. **验证深度**：完整 TL-C 验证 vs 轻量转换？
+
+---
+

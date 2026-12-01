@@ -19,6 +19,7 @@ import MyCPU.common._
 //   ISA_MAX_CYCLES 单个测试超时周期数 (默认 20000)
 class IsaSpec extends AnyFunSpec with ChiselSim {
   implicit val p: CoreParams = CoreParams(numRobEntries = 16, numIssueEntries = 8)
+  implicit val tlp: TileLinkParams = TileLinkParams()
 
   private val root: Path = Paths.get(sys.env.getOrElse("MILL_WORKSPACE_ROOT", sys.props("user.dir")))
   private val isaDir: Path = sys.env.get("ISA_DIR").map(Paths.get(_)).getOrElse(root.resolve("sim-out/isa-hex"))

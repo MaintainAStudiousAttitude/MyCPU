@@ -1,0 +1,181 @@
+#+TITLE: 阶段 2.0 验证报告：TileLink 技术路线确定
+#+DATE: 2026-11-22
+#+STARTUP: overview
+
+* 验证内容
+
+** 目标
+确定 rocket-chip 是否可作为 MyCPU 项目的 TileLink 实现依赖。
+
+** 测试环境
+- Mill: 1.1.2
+- Scala: 2.13.18
+- Chisel: 7.16.0
+- 目标 rocket-chip 版本: 1.6.0
+
+* 验证结果
+
+** ❌ Rocket-chip Maven 依赖失败
+
+*** 错误信息
+#+begin_src
+Resolution failed for 1 modules:
+  edu.berkeley.cs:rocket-chip_2.13:1.6.0
+    Not an internal Mill module
+    not found in Maven Central
+    not found in Sonatype
+#+end_src
+
+*** 根本原因
+rocket-chip **不以 Maven 制品形式发布到中央仓库**。
+
+Rocket-chip 采用的是 *源码级依赖* 的集成方式，通常作为：
+1. Git 子模块集成到其他项目
+2. 本地源码路径构建
+3. 使用 Chisel Playground 等官方集成范例
+
+参考：
+- https://github.com/chipsalliance/playground - 以源码形式引用 rocket-chip
+- https://github.com/chipsalliance/rocket-chip/blob/master/common.sc - 本身支持源码或 Ivy 两种方式
+
+** 技术路线决策
+
+*** 核心结论
+⚠️ **不能直接通过 Maven 坐标引入 rocket-chip**
+
+因此自动触发 **方案 B：自实现 TileLink 核心子集**
+
+*** 阶段 2 修订计划
+
+| 原计划 | 修订后 |
+|--------|--------|
+| 验证 rocket-chip (2 天) | 结论：不可用 ✓ |
+| 若成功→用 rocket-chip | 转入自实现方案 |
+| 若失败→自实现 TileLink | **现在执行** |
+| 时间表：2.1a (2-3 天) | 时间表：2.1b (3-5 天设计 + 5-7 天实现) |
+
+* 自实现 TileLink 核心子集方案
+
+## 设计原则（已定）
+
+✓ 完整的通道定义（不截断字段）
+✓ 支持 Get、Put、PutPartial、Arithmetic、Logical 操作
+✓ 字节掩码、大小、source ID 齐全
+✓ 参数化便于升级到 TL-C（Cached）
+✓ 预留协议检查点（assertion 友好）
+
+## 参考实现
+
+已生成：=docs/tilelink-reference-impl.scala=
+
+包含内容：
+- TLOpcode（操作码定义）
+- TLChannelA（请求）
+- TLChannelD（响应）
+- TLChannelE（确认，可选）
+- TileLinkUL（完整接口）
+- TLHelper（便利函数）
+- TileLinkMemory（简单测试内存模型）
+
+## 实施清单
+
+| 项目 | 位置 | 说明 |
+|------|------|------|
+| 基础定义 | =src/main/scala/CPU/Common/TileLink.scala= (新建) | 通道定义、操作码、接口 |
+| Frontend 适配 | =be/Frontend.scala= | 改造 imem 接口 |
+| LSU 适配 | =be/excuUnit/lsu.scala= | 改造 dmem 接口 |
+| 顶层连线 | =be/be-pipeline.scala= | 重新连接 Frontend/LSU |
+| 测试适配 | =test/testHarness.scala= | 新建 TileLinkMemory 实例 |
+| 桥接设计 | =src/main/scala/CPU/Common/TileLink2AXI4.scala= (新建) | 协议转换 |
+
+* 后续工作
+
+## 阶段 2.1b（从现在开始）
+
+### 子步骤
+1. **2.1b-1**（2-3 天）：设计 TileLink 完整定义
+   - 详细规范文档
+   - Chisel 编码标准确认
+   - 断言设计
+
+2. **2.1b-2**（3-4 天）：实现 TileLink 模块
+   - 编写 TileLink.scala
+   - 单元测试（简单读写）
+
+3. **2.1b-3**（2-3 天）：改造核心接口
+   - Frontend 改造
+   - LSU 改造
+   - 顶层连线
+   - 验证编译
+
+4. **2.1b-4**（1-2 天）：测试框架改造
+   - TestHarness 更新
+   - 基线重新验证（47/53）
+
+5. **2.1b-5**（3-5 天）：设计并实现 TileLink2AXI4 桥
+   - 转换逻辑
+   - 乱序处理
+   - 功能验证
+
+6. **2.1b-6**（4-5 天）：集成 CLINT + 最终验证
+   - CLINT 模块实现
+   - 中断机制验证
+   - IPC 数据收集
+
+### 预期输出（2.1b 完成）
+✓ 完整的 TileLink-UL 实现
+✓ 核心接口改造完成并验证
+✓ rv64ui-p 基线重新验证通过
+✓ TileLink2AXI4 桥完成
+✓ CLINT 集成就绪
+
+## 风险与缓解
+
+| 风险 | 缓解措施 |
+|------|---------|
+| TileLink 自实现有协议 bug | 完整的测试用例；参考 spec；小范围迭代 |
+| 接口改造导致基线失败 | 分步验证：先 Frontend(取指),再 LSU(访存) |
+| 乱序处理复杂性 | 先简化为单数据流,后续优化 |
+| 时间超期 | 明确设置每个子步骤的完成 deadline |
+
+* 决策确认点
+
+需要你的确认：
+
+1. **自实现 TileLink 是否可接受？**
+   - 预期质量：同商业 IP
+   - 预期时间：12-18 天（2.1b 全部完成）
+   - 收益：完全可控，易于扩展到 TL-C、TL-H
+
+2. **是否直接进入 2.1b-1（设计阶段）？**
+   - 或者先讨论更多细节
+
+3. **TileLink2AXI4 桥是否现在就设计，还是先完成 TileLink 再说？**
+   - 建议：现在就启动设计讨论（可并行进行）
+
+* 附录
+
+## 参考文档
+- TileLink Specification v1.8 (开源)
+  https://github.com/chipsalliance/rocket-chip/tree/master/docs
+- AXI4 Protocol Specification (Arm 官方)
+- 现有参考实现：docs/tilelink-reference-impl.scala
+
+## 依赖关系图
+```
+[TileLink 核心子集] ◄─ 2.1b-2
+      ↓
+[Core Interface 改造] ◄─ 2.1b-3 (Frontend, LSU)
+      ↓
+[Test Framework 改造] ◄─ 2.1b-4 (TestHarness)
+      ↓
+[TileLink2AXI4 桥] ◄─ 2.1b-5 (并行可进行)
+      ↓
+[CLINT 集成] ◄─ 2.1b-6
+      ↓
+[阶段 2 完成]
+```
+
+## 时间估算
+- 总计：12-18 个工作日
+- 建议 sprint 周期：2.1b-1~4 为第一阶段（8-10 天），2.1b-5~6 为第二阶段（4-8 天）

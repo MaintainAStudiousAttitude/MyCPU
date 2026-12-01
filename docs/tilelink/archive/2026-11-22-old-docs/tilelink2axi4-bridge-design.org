@@ -1,0 +1,489 @@
+#+TITLE: TileLink2AXI4 协议桥设计文档
+#+DATE: 2026-11-22
+#+STARTUP: overview
+
+* 概述
+
+TileLink2AXI4 桥是连接 TileLink-UL 总线和 AXI4 外设/内存的关键部件。它负责将 TileLink 请求/响应转换为 AXI4 格式，反之亦然。
+
+** 目标
+
+- 支持 TileLink-UL 到 AXI4 的完整转换
+- 支持乱序请求和乱序响应
+- 支持可配置的数据宽度转换
+- 为后续升级到 TL-C 和多主人场景预留扩展点
+
+** 设计场景
+
+| 阶段 | 场景 | 说明 |
+|------|------|------|
+| 2 | 单核 SoC | 连接 TileLinkMemory（模拟内存）|
+| 3-4 | 单核 + Cache | 连接 DDR 控制器 |
+| 5 | Broadcast Hub | 连接外设 |
+| 6+ | 多核 | 连接共享 L2、PLIC 等 |
+
+---
+
+* AXI4 总线接口
+
+## 通道定义
+
+AXI4 有 5 个独立的握手通道，每个通道遵循 Ready-Valid 握手。
+
+### 写地址通道（AW - Write Address）
+
+| 信号 | 位宽 | 说明 |
+|------|------|------|
+| awaddr | 64 | 写地址 |
+| awlen | 8 | 突发长度（0-255，表示 1-256 次传输） |
+| awsize | 3 | 传输大小（0=1B, 1=2B, 2=4B, 3=8B, ...） |
+| awburst | 2 | 突发类型（0=FIXED, 1=INCR, 2=WRAP） |
+| awid | idBits | 写事务 ID |
+| awvalid | 1 | 写地址有效 |
+| awready | 1 | 写地址就绪 |
+
+### 写数据通道（W - Write Data）
+
+| 信号 | 位宽 | 说明 |
+|------|------|------|
+| wdata | 64 | 写数据 |
+| wstrb | 8 | 写使能（字节掩码） |
+| wlast | 1 | 最后一拍（突发的最后一个数据） |
+| wvalid | 1 | 数据有效 |
+| wready | 1 | 数据就绪 |
+
+### 写响应通道（B - Write Response）
+
+| 信号 | 位宽 | 说明 |
+|------|------|------|
+| bid | idBits | 写响应 ID（对应 awid） |
+| bresp | 2 | 响应状态（0=OKAY, 1=EXOKAY, 2=SLVERR, 3=DECERR） |
+| bvalid | 1 | 响应有效 |
+| bready | 1 | 响应就绪 |
+
+### 读地址通道（AR - Read Address）
+
+| 信号 | 位宽 | 说明 |
+|------|------|------|
+| araddr | 64 | 读地址 |
+| arlen | 8 | 突发长度（0-255） |
+| arsize | 3 | 传输大小 |
+| arburst | 2 | 突发类型 |
+| arid | idBits | 读事务 ID |
+| arvalid | 1 | 读地址有效 |
+| arready | 1 | 读地址就绪 |
+
+### 读数据通道（R - Read Data）
+
+| 信号 | 位宽 | 说明 |
+|------|------|------|
+| rdata | 64 | 读数据 |
+| rresp | 2 | 响应状态 |
+| rlast | 1 | 最后一拍 |
+| rid | idBits | 读响应 ID（对应 arid） |
+| rvalid | 1 | 数据有效 |
+| rready | 1 | 数据就绪 |
+
+---
+
+* 转换规则
+
+## Get 操作（TL → AXI4 读）
+
+### 转换映射
+
+```
+TileLink Get 请求：
+  - opcode = 4
+  - size = sz
+  - address = addr
+  - source = id
+  - mask = 0xFF
+
+转换为 AXI4 读事务：
+  - araddr = addr
+  - arsize = sz
+  - arid = id（来自 TL source）
+  - arlen = 0（单拍读）
+  - arburst = INCR
+```
+
+### 时序规则
+
+1. Manager 在 `a_valid & a_ready` 时发送 Get 请求
+2. 桥在下一拍转发到 `arvalid`
+3. 内存返回 `rdata` 和 `rvalid`
+4. 桥转换为 Channel D 的 `AccessAckData`
+
+### 多拍读处理
+
+**当前版本**：每个 Get 请求对应单拍读（arlen=0）
+
+**后续扩展**：
+- 支持多拍读（arlen > 0）
+- 需要合并多个 rdata 为单个响应，或拆分为多个响应
+
+---
+
+## PutFullData / PutPartial 操作（TL → AXI4 写）
+
+### 转换映射
+
+```
+TileLink Put 请求：
+  - opcode = 0 或 1
+  - size = sz
+  - address = addr
+  - source = id
+  - data = wdata
+  - mask = wmask
+
+转换为 AXI4 写事务：
+  - awaddr = addr
+  - awsize = sz
+  - awid = id（来自 TL source）
+  - awlen = 0（单拍写）
+  - awburst = INCR
+  - wdata = wdata
+  - wstrb = wmask
+```
+
+### 时序规则
+
+1. Manager 在 `a_valid & a_ready` 时发送 Put 请求
+2. 桥同时或在下一拍转发 `awvalid` 和 `wvalid`
+3. 内存返回 `bvalid` 确认
+4. 桥转换为 Channel D 的 `AccessAck`
+
+### 多拍写处理
+
+**当前版本**：每个 Put 请求对应单拍写（awlen=0）
+
+**后续扩展**：
+- 支持多拍写（awlen > 0）
+- 需要将单个 Put 拆分为多个 W 传输
+
+---
+
+## Arithmetic / Logical 操作（TL → AXI4 原子操作）
+
+### 策略
+
+**方案 A**：硬件原子（推荐，如果 AXI4 支持 AXI-ACE）
+- 使用 AXI-ACE 的 Atomic Access 功能
+- 需要扩展 AXI4 总线为 AXI-ACE
+
+**方案 B**：模拟原子（简化，本版本采用）
+- 在桥中用互斥锁模拟原子操作
+- 或者通过软件陷阱到 hart 进行原子操作
+
+### 本版本实现（模拟）
+
+```
+Arithmetic/Logical 请求处理流程：
+
+1. 发送 AXI4 读请求（AR 通道）读取原值
+2. 在桥中执行算术/逻辑操作
+3. 发送 AXI4 写请求（AW+W 通道）写回新值
+4. 返回 TileLink Channel D 响应（原值）
+```
+
+**限制**：不能保证真正的原子性（多主人场景下可能有冲突）
+
+---
+
+## 响应转换
+
+### AXI4 → TileLink
+
+**读响应转换**：
+```
+AXI4 R 响应：
+  - rdata
+  - rresp = 0（OKAY）
+
+↓ 转换为
+
+TileLink Channel D：
+  - opcode = AccessAckData (1)
+  - data = rdata
+  - source = rid
+  - denied = (rresp != 0)
+```
+
+**写响应转换**：
+```
+AXI4 B 响应：
+  - bresp = 0（OKAY）
+
+↓ 转换为
+
+TileLink Channel D：
+  - opcode = AccessAck (0)
+  - source = bid
+  - denied = (bresp != 0)
+```
+
+---
+
+* 乱序处理
+
+## 核心要求
+
+- TileLink 允许乱序响应（通过 source ID 匹配）
+- AXI4 允许乱序响应（通过 xid 匹配）
+- 桥需要维护请求-响应的对应关系
+
+## 实现方案
+
+### 请求队列（Request Queue）
+
+```
+当请求到达时：
+  1. 记录 (TL_source, AXI_id, operation_type)
+  2. 分配 AXI ID 映射
+  3. 转发请求到 AXI4 总线
+
+当响应到达时：
+  1. 通过 AXI_id 查找原始 TL_source
+  2. 在 Channel D 中恢复 TL_source
+  3. 返回 TileLink 响应
+```
+
+### ID 映射表
+
+```
+维护一个映射表：
+  AXI_id → (TL_source, operation, addr, ...)
+
+大小：与 AXI idBits 相关
+  例：AXI idBits=4 → 16 个条目
+```
+
+### 背压处理
+
+```
+当 AXI4 侧背压时：
+  → 拉低 TileLink Channel A 的 ready
+  → Manager 停止发送新请求
+
+当 TileLink 侧背压时：
+  → 拉低 AXI4 总线的 ready
+  → 内存停止发送请求
+```
+
+---
+
+* 数据宽度转换
+
+## 场景
+
+| TL 宽度 | AXI4 宽度 | 处理 |
+|--------|----------|------|
+| 64 | 64 | 1:1（无转换） |
+| 64 | 128 | 合并（2×64 → 128） |
+| 64 | 32 | 拆分（64 → 2×32） |
+
+## 合并（64 → 128）
+
+```
+请求 1（addr=0x0, data=D0）+ 请求 2（addr=0x8, data=D1）
+  → AXI4 128-bit 写请求（wdata = D1||D0, wstrb = 0xFFFF）
+```
+
+**条件**：
+- 两个地址连续且对齐
+- 操作类型相同
+- 时序上相邻
+
+## 拆分（64 → 32）
+
+```
+请求（addr=0x0, size=3, data=0xDEADBEEFCAFEBABE）
+  → AXI4 32-bit 写 2 次
+    - 写 1：awaddr=0x0, wdata=0xCAFEBABE, wstrb=0x0F
+    - 写 2：awaddr=0x4, wdata=0xDEADBEEF, wstrb=0x0F
+```
+
+**条件**：
+- 拆分后每个片段不超过 AXI4 最大传输大小
+
+---
+
+* 控制流设计
+
+## 顶层结构
+
+```
+TileLink 侧（上游）       桥逻辑（中间）         AXI4 侧（下游）
+    ├─ Channel A      ───→ [请求解析]  ───→ AW / AR 通道
+    │
+    ├─ Channel D      ←──── [响应组装]  ←──── B / R 通道
+    │
+    └─ Channel E      ───→ [可选]
+```
+
+## 状态机
+
+### 请求侧状态机
+
+```
+s_IDLE
+  ↓ Channel A valid
+s_FORWARD_REQ（转发请求到 AXI4）
+  ↓ AXI4 ready
+s_IDLE
+```
+
+### 响应侧状态机
+
+```
+s_IDLE
+  ↓ AXI4 B/R valid
+s_FORWARD_RESP（转发响应到 Channel D）
+  ↓ Channel D ready
+s_IDLE
+```
+
+---
+
+* 配置与参数
+
+## 推荐参数
+
+```scala
+case class TileLink2AXI4Params(
+  // TileLink 侧
+  tlAddrBits: Int = 64,
+  tlDataBits: Int = 64,
+  tlIdBits: Int = 4,
+
+  // AXI4 侧
+  axiAddrBits: Int = 64,
+  axiDataBits: Int = 64,  // 可与 TL 不同
+  axiIdBits: Int = 4,
+
+  // 桥功能
+  supportMerge: Boolean = false,   // 是否支持数据合并
+  supportSplit: Boolean = false,   // 是否支持数据拆分
+  supportAtomic: Boolean = false   // 是否支持原子操作
+)
+```
+
+## 可选功能
+
+| 功能 | 阶段 2 | 阶段 4 | 说明 |
+|------|--------|--------|------|
+| 单拍转换 | ✓ | ✓ | 必须 |
+| 乱序处理 | ✓ | ✓ | 必须 |
+| 多拍突发 | - | ✓ | 可选 |
+| 数据宽度转换 | - | ✓ | 可选 |
+| 原子操作 | - | ✓ | 可选 |
+
+---
+
+* 验证与测试
+
+## 验证检查清单
+
+- [ ] 请求转换规则无误
+- [ ] 响应转换规则无误
+- [ ] ID 映射一致性正确
+- [ ] 乱序处理无死锁
+- [ ] 背压传播正确
+- [ ] 时序无竞争条件
+
+## 测试用例
+
+### 基本测试
+
+| 测试 | 说明 |
+|------|------|
+| 单次读 | Get 操作转换为 AXI4 读 |
+| 单次写 | Put 操作转换为 AXI4 写 |
+| 乱序读 | 多个 Get 乱序返回 |
+| 乱序写 | 多个 Put 乱序返回 |
+| 混合操作 | 读写混合，乱序返回 |
+
+### 高级测试
+
+| 测试 | 说明 |
+|------|------|
+| 背压读 | AXI4 R 通道背压 |
+| 背压写 | AXI4 B 通道背压 |
+| 原子操作 | Arithmetic/Logical 操作 |
+| 错误响应 | AXI4 返回 SLVERR / DECERR |
+
+---
+
+* 升级路径
+
+## 升级到支持多主人
+
+**阶段 2 假设**：
+- 单个 TileLink 总线
+- 单个 AXI4 主人
+
+**阶段 6 升级**：
+- 多个 TileLink 总线（双核）
+- 单个共享的 AXI4 总线
+- 需要仲裁和地址映射
+
+## 升级到支持一致性
+
+**阶段 2 假设**：
+- 无一致性需求（UL 层）
+
+**阶段 4 升级**：
+- TileLink 升级到 TL-C
+- 需要 AXI-ACE 或自定义一致性协议
+
+---
+
+* 参考与附录
+
+## 时序图示例
+
+### 简单读操作
+
+```
+时钟周期：  0      1      2      3      4
+         ─────────────────────────────
+TL A      ┌──┐
+valid     └──┘ ───── [Get 请求]
+ready           ─────
+
+AR        ┌──────────┐
+valid     └──────────┘ ─── [AXI4 读地址]
+ready                 ─────
+
+R         ───────────────┐
+valid                     └──┐
+rdata                   xxxxxxxxxxxxxxx
+
+TL D          ┌──┐
+valid         └──┘ ─── [AccessAckData 响应]
+ready              ────
+```
+
+### 乱序读操作
+
+```
+TL 请求：Get(id=0) → Get(id=1)
+AXI4 返回：R(id=1) → R(id=0)（乱序）
+TL 响应：AccessAckData(source=1) → AccessAckData(source=0)
+```
+
+---
+
+* 实现检查清单
+
+实现前检查：
+
+- [ ] 确认 AXI4 侧是否支持 AXI-ACE（原子操作）
+- [ ] 确认 AXI4 ID 宽度和 TL ID 宽度的映射关系
+- [ ] 确认数据宽度和字节掩码的对齐规则
+- [ ] 确认背压在所有通道的传播逻辑
+- [ ] 确认乱序响应的匹配机制
+- [ ] 编写完整的单元测试和集成测试
+

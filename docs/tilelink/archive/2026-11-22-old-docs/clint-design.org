@@ -1,0 +1,641 @@
+#+TITLE: CLINT 模块设计文档
+#+DATE: 2026-11-22
+#+STARTUP: overview
+
+* 概述
+
+CLINT（Core Local INTerrupt）是 RISC-V 规范中定义的核心本地中断控制器，负责提供：
+1. 定时器中断（machine timer interrupt）
+2. 软件中断（machine software interrupt）
+
+本文档基于 RISC-V Privileged Spec v1.12，专为 MyCPU 项目的单核场景设计。
+
+** 参考规范
+
+- RISC-V Privileged Specification v1.12（Chapter 3.1.9 - Machine Timer Registers）
+- SiFive CLINT 实现（https://github.com/sifive/sifive-blocks）
+- 开源 Rocket-chip CLINT
+
+** 设计目标
+
+- 支持单核的定时器中断和软件中断
+- 通过 TileLink-UL 总线访问（内存映射寄存器）
+- 为阶段 6（双核）预留扩展空间
+
+---
+
+* 功能概述
+
+## 中断类型
+
+### 定时器中断（Timer Interrupt）
+
+**用途**：
+- 为操作系统提供周期性时钟（scheduler tick）
+- 支持精确的时间测量
+
+**触发条件**：
+```
+当 mtime >= mtimecmp 时，产生定时器中断
+```
+
+**使用流程**：
+1. 软件写 `mtimecmp` 设置下一次中断的时刻
+2. 硬件持续递增 `mtime`
+3. 当 `mtime >= mtimecmp`，硬件拉高 `timer_irq` 信号
+4. 软件在中断处理程序中更新 `mtimecmp`
+
+### 软件中断（Software Interrupt）
+
+**用途**：
+- 核间中断（多核场景）
+- 软件触发的中断
+
+**触发条件**：
+```
+当 msip[hartid] == 1 时，产生软件中断
+```
+
+**使用流程**：
+1. 软件写 `msip` 寄存器置 1
+2. 硬件拉高 `soft_irq` 信号
+3. 软件在中断处理程序中写 `msip` 清 0
+
+---
+
+* 寄存器定义
+
+## 寄存器地址映射
+
+### 基地址（可配置）
+
+```
+CLINT_BASE = 0x02000000（建议值，参考 SiFive）
+```
+
+### 寄存器列表
+
+| 偏移地址 | 名称 | 宽度 | 访问 | 说明 |
+|---------|------|------|------|------|
+| 0x0000 | msip[0] | 32 | RW | Hart 0 的软件中断位 |
+| 0x0004 | msip[1] | 32 | RW | Hart 1 的软件中断位（多核） |
+| ... | ... | ... | ... | ... |
+| 0x4000 | mtimecmp[0] | 64 | RW | Hart 0 的定时器比较值 |
+| 0x4008 | mtimecmp[1] | 64 | RW | Hart 1 的定时器比较值（多核） |
+| ... | ... | ... | ... | ... |
+| 0xBFF8 | mtime | 64 | RW | 当前时间计数器 |
+
+**说明**：
+- `msip[]` 数组支持最多 4095 个 hart（0x0000-0x3FFF）
+- `mtimecmp[]` 数组支持最多 4095 个 hart（0x4000-0xBFF7）
+- `mtime` 只有一个，所有 hart 共享
+
+---
+
+## msip[hartid] - 软件中断位
+
+### 地址
+
+```
+msip[hartid] = CLINT_BASE + hartid * 4
+例：msip[0] = 0x02000000
+```
+
+### 字段定义
+
+```
+位      | 名称 | 访问 | 复位值 | 说明
+────────┼──────┼──────┼────────┼──────────────
+[31:1]  | -    | RO   | 0      | 保留，读为 0
+[0]     | irq  | RW   | 0      | 软件中断位
+```
+
+### 行为
+
+**写操作**：
+- 写 1：产生软件中断（`soft_irq[hartid]` 拉高）
+- 写 0：清除软件中断（`soft_irq[hartid]` 拉低）
+
+**读操作**：
+- 读取当前软件中断状态（bit 0）
+- 高 31 位读为 0
+
+**多核场景**：
+- Hart A 可以通过写 `msip[B]` 向 Hart B 发送核间中断
+
+---
+
+## mtimecmp[hartid] - 定时器比较值
+
+### 地址
+
+```
+mtimecmp[hartid] = CLINT_BASE + 0x4000 + hartid * 8
+例：mtimecmp[0] = 0x02004000
+```
+
+### 字段定义
+
+```
+位      | 名称 | 访问 | 复位值 | 说明
+────────┼──────┼──────┼────────┼──────────────
+[63:0]  | cmp  | RW   | 全 1   | 定时器比较值
+```
+
+### 行为
+
+**写操作**：
+- 设置下一次定时器中断的时刻
+- 当 `mtime >= mtimecmp`，产生中断
+
+**读操作**：
+- 读取当前比较值
+
+**初始值**：
+- 复位时为全 1（0xFFFFFFFFFFFFFFFF），保证不立即触发中断
+
+**64 位写处理**：
+- 如果总线宽度为 32 位，需要两次写操作
+- 推荐先写高 32 位，再写低 32 位（避免中间触发中断）
+
+---
+
+## mtime - 当前时间计数器
+
+### 地址
+
+```
+mtime = CLINT_BASE + 0xBFF8
+例：mtime = 0x0200BFF8
+```
+
+### 字段定义
+
+```
+位      | 名称 | 访问 | 复位值 | 说明
+────────┼──────┼──────┼────────┼──────────────
+[63:0]  | time | RW   | 0      | 当前时间计数
+```
+
+### 行为
+
+**硬件递增**：
+- 每个时钟周期自动递增 1（或按配置的分频比递增）
+- 频率建议：1 MHz 或 10 MHz（参考 SiFive）
+
+**写操作**：
+- 软件可写入任意值，重置计数器
+- 用途：系统初始化、时钟同步
+
+**读操作**：
+- 读取当前时间计数
+- 用途：获取时间戳、测量延迟
+
+**溢出**：
+- 64 位计数器溢出需要约 2^64 个周期（1 MHz 时约 584942 年）
+- 实际应用中无需考虑溢出
+
+---
+
+* 中断逻辑
+
+## 定时器中断生成
+
+```scala
+// 伪代码
+timer_irq[hartid] := (mtime >= mtimecmp[hartid])
+```
+
+**特性**：
+- 电平触发（level-triggered）
+- 中断信号会一直保持，直到软件更新 `mtimecmp` 使条件不再满足
+
+**中断处理流程**：
+```
+1. 硬件：mtime >= mtimecmp → timer_irq = 1
+2. 核心：跳转到 mtvec
+3. 软件：读取 mcause，识别为定时器中断
+4. 软件：更新 mtimecmp = mtime + INTERVAL
+5. 硬件：timer_irq = 0（条件不满足）
+6. 软件：mret 返回
+```
+
+## 软件中断生成
+
+```scala
+// 伪代码
+soft_irq[hartid] := msip[hartid][0]
+```
+
+**特性**：
+- 电平触发
+- 中断信号会一直保持，直到软件写 `msip` 清 0
+
+**中断处理流程**：
+```
+1. 硬件或其他核：写 msip[hartid] = 1 → soft_irq[hartid] = 1
+2. 核心：跳转到 mtvec
+3. 软件：读取 mcause，识别为软件中断
+4. 软件：写 msip[hartid] = 0
+5. 硬件：soft_irq[hartid] = 0
+6. 软件：mret 返回
+```
+
+---
+
+* 接口设计
+
+## TileLink-UL 从接口
+
+```scala
+class CLINT(implicit p: TileLinkParams) extends Module {
+  val io = IO(new Bundle {
+    // TileLink 从接口
+    val tl = Flipped(new TileLinkUL)
+
+    // 中断输出（每个 hart 一组）
+    val timer_irq = Output(Vec(numHarts, Bool()))
+    val soft_irq  = Output(Vec(numHarts, Bool()))
+  })
+}
+```
+
+**说明**：
+- `tl` 接口接收来自 TileLink 总线的读写请求
+- `timer_irq` 和 `soft_irq` 输出到对应 hart 的 CSR 模块
+
+## 核心接口
+
+```scala
+// 在 MyCoreTop 中
+class MyCoreTop extends Module {
+  val io = IO(new Bundle {
+    // ... 原有接口
+    val timer_irq = Input(Bool())
+    val soft_irq  = Input(Bool())
+  })
+
+  // 连接到 CSR
+  csr.io.timer_irq := io.timer_irq
+  csr.io.soft_irq  := io.soft_irq
+}
+```
+
+---
+
+* 时序与性能
+
+## mtime 递增频率
+
+**推荐值**：
+- 1 MHz（每微秒递增 1）
+- 10 MHz（每 0.1 微秒递增 1）
+
+**实现方式**：
+```scala
+// 分频器
+val mtime_tick_counter = RegInit(0.U(log2Ceil(CLK_FREQ / MTIME_FREQ).W))
+val mtime_tick = WireDefault(false.B)
+
+mtime_tick_counter := mtime_tick_counter + 1.U
+when(mtime_tick_counter === (CLK_FREQ / MTIME_FREQ - 1).U) {
+  mtime_tick_counter := 0.U
+  mtime_tick := true.B
+}
+
+when(mtime_tick) {
+  mtime := mtime + 1.U
+}
+```
+
+**示例**：
+- 系统时钟 100 MHz，mtime 目标 1 MHz
+- 分频比 = 100 MHz / 1 MHz = 100
+- 每 100 个系统时钟周期，mtime 递增 1
+
+## 访问延迟
+
+**读操作**：
+- 寄存器读：1-2 拍
+- 通过 TileLink 总线：总延迟 = 总线延迟 + 寄存器读延迟
+
+**写操作**：
+- 寄存器写：1 拍
+- 通过 TileLink 总线：总延迟 = 总线延迟 + 寄存器写延迟
+
+## 中断响应延迟
+
+**从触发到核心感知**：
+```
+mtime >= mtimecmp（时刻 T）
+  ↓ 1 拍
+timer_irq 输出到 CSR（时刻 T+1）
+  ↓ 1 拍
+CSR 检测到中断，设置 mip.MTIP（时刻 T+2）
+  ↓ N 拍（取决于流水线状态）
+核心跳转到 mtvec（时刻 T+2+N）
+```
+
+**典型延迟**：3-10 拍
+
+---
+
+* 地址解码
+
+## 地址范围
+
+```
+CLINT 地址范围：[CLINT_BASE, CLINT_BASE + 0xC000)
+
+子范围：
+  msip：      [0x02000000, 0x02003FFF]（16 KB）
+  mtimecmp：  [0x02004000, 0x0200BFFF]（32 KB）
+  mtime：     [0x0200BFF8, 0x0200BFFF]（8 B）
+```
+
+## 地址解码逻辑
+
+```scala
+// 伪代码
+val addr = io.tl.a.bits.address
+
+val is_msip     = (addr >= 0x02000000.U) && (addr < 0x02004000.U)
+val is_mtimecmp = (addr >= 0x02004000.U) && (addr < 0x0200C000.U)
+val is_mtime    = (addr === 0x0200BFF8.U)
+
+val hartid_msip = addr(13, 2)  // 提取 hart ID（msip 是 4 字节对齐）
+val hartid_mtimecmp = addr(14, 3)  // 提取 hart ID（mtimecmp 是 8 字节对齐）
+```
+
+---
+
+* 实现要点
+
+## 状态寄存器
+
+```scala
+// 每个 hart 一组
+val msip_regs     = RegInit(VecInit(Seq.fill(numHarts)(0.U(32.W))))
+val mtimecmp_regs = RegInit(VecInit(Seq.fill(numHarts)(~0.U(64.W))))  // 全 1
+
+// 共享的 mtime
+val mtime_reg = RegInit(0.U(64.W))
+```
+
+## TileLink 请求处理
+
+```scala
+// 简化流程
+when(io.tl.a.fire) {
+  val addr = io.tl.a.bits.address
+  val opcode = io.tl.a.bits.opcode
+  val data = io.tl.a.bits.data
+
+  when(opcode === TLOpcode.Get) {
+    // 读操作
+    val rdata = MuxCase(0.U, Seq(
+      is_msip     -> msip_regs(hartid_msip),
+      is_mtimecmp -> mtimecmp_regs(hartid_mtimecmp),
+      is_mtime    -> mtime_reg
+    ))
+    // 返回 AccessAckData
+    io.tl.d.bits.opcode := TLOpcode.AccessAckData
+    io.tl.d.bits.data   := rdata
+  }.elsewhen(opcode === TLOpcode.PutFullData) {
+    // 写操作
+    when(is_msip) {
+      msip_regs(hartid_msip) := data(0)
+    }.elsewhen(is_mtimecmp) {
+      mtimecmp_regs(hartid_mtimecmp) := data
+    }.elsewhen(is_mtime) {
+      mtime_reg := data
+    }
+    // 返回 AccessAck
+    io.tl.d.bits.opcode := TLOpcode.AccessAck
+  }
+}
+```
+
+## 中断输出生成
+
+```scala
+// 为每个 hart 生成中断信号
+for (i <- 0 until numHarts) {
+  io.timer_irq(i) := (mtime_reg >= mtimecmp_regs(i))
+  io.soft_irq(i)  := msip_regs(i)(0)
+}
+```
+
+---
+
+* 集成到 SoC
+
+## 总线连接
+
+```
+MyCoreTop
+  ├─ imem ──┐
+  │         │
+  └─ dmem ──┴─ TileLink Crossbar ─┬─ TileLinkMemory
+                                   │
+                                   ├─ CLINT
+                                   │
+                                   └─ 其他外设
+```
+
+## 中断连线
+
+```scala
+// 在 SoC 顶层
+val clint = Module(new CLINT)
+clint.io.tl <> crossbar.io.slaves(1)  // CLINT 挂在 slave 端口 1
+
+core.io.timer_irq := clint.io.timer_irq(0)  // Hart 0
+core.io.soft_irq  := clint.io.soft_irq(0)
+```
+
+## 地址映射
+
+| 设备 | 基地址 | 大小 | 说明 |
+|------|--------|------|------|
+| 内存 | 0x80000000 | 128 MB | 主内存 |
+| CLINT | 0x02000000 | 64 KB | 中断控制器 |
+| PLIC | 0x0C000000 | 64 MB | 外部中断（后续） |
+| UART | 0x10000000 | 4 KB | 串口（后续） |
+
+---
+
+* 验证与测试
+
+## 功能测试
+
+### 测试 1：基本定时器中断
+
+```c
+// 测试代码
+void test_timer_interrupt() {
+  uint64_t *mtime = (uint64_t*)0x0200BFF8;
+  uint64_t *mtimecmp = (uint64_t*)0x02004000;
+
+  // 设置中断时刻
+  *mtimecmp = *mtime + 1000;
+
+  // 使能定时器中断
+  set_csr(mie, MIE_MTIE);
+  set_csr(mstatus, MSTATUS_MIE);
+
+  // 等待中断
+  while(!interrupt_occurred);
+
+  printf("Timer interrupt fired!\n");
+}
+```
+
+### 测试 2：软件中断
+
+```c
+// 测试代码
+void test_soft_interrupt() {
+  uint32_t *msip = (uint32_t*)0x02000000;
+
+  // 触发软件中断
+  *msip = 1;
+
+  // 使能软件中断
+  set_csr(mie, MIE_MSIE);
+  set_csr(mstatus, MSTATUS_MIE);
+
+  // 等待中断
+  while(!interrupt_occurred);
+
+  printf("Software interrupt fired!\n");
+
+  // 清除软件中断
+  *msip = 0;
+}
+```
+
+### 测试 3：mtime 读写
+
+```c
+// 测试代码
+void test_mtime_rw() {
+  uint64_t *mtime = (uint64_t*)0x0200BFF8;
+
+  // 写 mtime
+  *mtime = 0x123456789ABCDEF0ULL;
+
+  // 读 mtime
+  uint64_t val = *mtime;
+  assert(val == 0x123456789ABCDEF0ULL);
+
+  printf("mtime read/write OK\n");
+}
+```
+
+## 时序测试
+
+### 测试 4：中断延迟测量
+
+```c
+void test_interrupt_latency() {
+  uint64_t *mtime = (uint64_t*)0x0200BFF8;
+  uint64_t *mtimecmp = (uint64_t*)0x02004000;
+
+  uint64_t t_set = *mtime;
+  *mtimecmp = t_set + 100;
+
+  // 在中断处理程序中记录时间
+  // latency = t_handler - (t_set + 100)
+}
+```
+
+## 压力测试
+
+### 测试 5：高频定时器中断
+
+```c
+void test_high_freq_timer() {
+  // 每 10 微秒触发一次中断
+  uint64_t interval = 10;  // 假设 mtime 为 1 MHz
+
+  for (int i = 0; i < 1000; i++) {
+    *mtimecmp = *mtime + interval;
+    wait_interrupt();
+  }
+
+  printf("1000 high-freq interrupts OK\n");
+}
+```
+
+---
+
+* 多核扩展（阶段 6）
+
+## 设计变更
+
+**单核版本（阶段 2）**：
+- numHarts = 1
+- 只有 msip[0]、mtimecmp[0]
+- timer_irq、soft_irq 是单信号
+
+**双核版本（阶段 6）**：
+- numHarts = 2
+- msip[0]、msip[1]、mtimecmp[0]、mtimecmp[1]
+- timer_irq、soft_irq 是 Vec(2, Bool())
+
+## 核间中断
+
+```c
+// Hart 0 向 Hart 1 发送核间中断
+void send_ipi_to_hart1() {
+  uint32_t *msip1 = (uint32_t*)0x02000004;  // msip[1]
+  *msip1 = 1;
+}
+
+// Hart 1 的中断处理程序
+void hart1_soft_irq_handler() {
+  uint32_t *msip1 = (uint32_t*)0x02000004;
+  *msip1 = 0;  // 清除中断
+
+  printf("Hart 1 received IPI from Hart 0\n");
+}
+```
+
+---
+
+* 参考文献
+
+1. RISC-V Privileged Specification v1.12
+   - Chapter 3.1.9: Machine Timer Registers (mtime and mtimecmp)
+   - Chapter 3.1.14: Machine Interrupt Registers (mip and mie)
+
+2. SiFive CLINT Specification
+   - https://github.com/sifive/sifive-blocks/tree/master/src/main/scala/devices/clint
+
+3. Rocket-chip CLINT 实现
+   - https://github.com/chipsalliance/rocket-chip
+
+4. TileLink Specification v1.8
+
+---
+
+* 实现检查清单
+
+实现前检查：
+
+- [ ] 确认 CLINT 基地址和地址范围
+- [ ] 确认 mtime 递增频率和分频比
+- [ ] 确认 hart 数量（单核 vs 多核）
+- [ ] 确认中断信号的连接路径（CLINT → CSR → 流水线）
+- [ ] 确认 TileLink 接口的参数（地址宽度、数据宽度、ID 宽度）
+- [ ] 编写完整的功能测试和中断处理程序
+
+实现后验证：
+
+- [ ] 基本定时器中断测试通过
+- [ ] 软件中断测试通过
+- [ ] mtime 读写测试通过
+- [ ] 中断延迟在可接受范围
+- [ ] 高频中断测试通过
+- [ ] 与 rv64mi 中断相关测试对齐

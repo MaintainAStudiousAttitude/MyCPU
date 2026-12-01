@@ -1,0 +1,481 @@
+#+TITLE: TileLink-C 完整规范定义
+#+DATE: 2026-11-22
+#+STARTUP: overview
+
+* 概述
+
+本文档定义了 MyCPU 项目中使用的 TileLink-C 协议的完整接口。
+
+** 适用范围
+
+- 阶段 2（单核）：实现 UH 子集
+- 阶段 6+（多核）：升级到完整 TL-C 语义
+
+** 设计原则
+
+1. **接口优先**：对外暴露完整 TL-C 接口定义
+2. **语义递进**：阶段 2 实现 UH 子集，阶段 6 补充一致性
+3. **文档澄清**：明确标注每个功能的实现状态
+
+** 参考文献
+
+- TileLink Specification v1.8（RISC-V Foundation）
+- Rocket-chip 源代码
+- RISC-V Privileged Specification
+
+---
+
+* Channel A（请求）：完整定义
+
+## 字段定义
+
+| 字段名 | 位宽 | 类型 | 说明 |
+|--------|------|------|------|
+| opcode | 3 | UInt | 操作类型（0-7） |
+| param | 3 | UInt | 操作参数 |
+| size | 3 | UInt | log2(字节数)：0=1B, 1=2B, 2=4B, 3=8B, ... 7=128B |
+| source | idBits | UInt | 请求 ID，用于匹配响应（0-15，idBits=4） |
+| address | 64 | UInt | 物理地址（字节寻址） |
+| mask | 8 | UInt | 字节掩码（mask[i]=1 表示第 i 字节有效） |
+| data | 64 | UInt | 写数据 |
+| corrupt | 1 | Bool | 数据是否损坏（通常为 0） |
+
+### TL-C 新增字段
+
+| 字段名 | 位宽 | 类型 | 说明 |
+|--------|------|------|------|
+| grow | 2 | UInt | 权限增长（⊗ 阶段 2 不用） |
+| shrink | 2 | UInt | 权限缩减（⊗ 阶段 2 不用） |
+| prune | 1 | Bool | 修剪提示（⊗ 阶段 2 不用） |
+
+## 操作码定义
+
+### UH 层操作码（阶段 2 实现）
+
+| 操作 | 码值 | 阶段 2 | 说明 |
+|------|------|--------|------|
+| Get | 4 | ✓ | 读请求 |
+| PutFullData | 0 | ✓ | 完整数据写 |
+| PutPartial | 1 | ✓ | 部分数据写 |
+| Arithmetic | 2 | ✓ | 原子算术操作 |
+| Logical | 3 | ✓ | 原子逻辑操作 |
+| Intent | 5 | ⊗ | 预取提示（阶段 6） |
+
+### TL-C 层操作码（阶段 6 实现）
+
+| 操作 | 码值 | 阶段 2 | 说明 |
+|------|------|--------|------|
+| AcquireBlock | 6 | ⊗ | 块 acquire（阶段 6） |
+| AcquirePerm | 7 | ⊗ | 权限 acquire（阶段 6） |
+
+## 握手规则
+
+### Ready-Valid 握手
+
+```
+时钟周期：  N      N+1      N+2
+           ───────────────────
+valid      ──────────┐  ┌────
+ready      ─┐  ┌─────┘  └──
+握手       X  ✓  X
+           ───────────────────
+```
+
+- 周期 N：valid=1, ready=0 → 握手不发生，等待
+- 周期 N+1：valid=1, ready=1 → 握手发生，数据锁存
+- 周期 N+2：valid=0 → 下一个请求
+
+### 通道独立性
+
+- Channel A、D、E 完全独立
+- 一个通道的背压不影响其他通道
+- 允许不对齐的时序（例如多个请求后再有响应）
+
+## 字段约束
+
+### address 对齐
+
+```
+size=k 的访问地址低 k 位必须为 0
+示例：
+  size=0 (1B)   → addr[0] 可为任意值
+  size=1 (2B)   → addr[0] = 0
+  size=2 (4B)   → addr[1:0] = 0
+  size=3 (8B)   → addr[2:0] = 0
+```
+
+### mask 编码
+
+```
+mask[i] = 1 表示第 i 个字节有效
+示例（64 位数据）：
+  写前 2 字节：mask = 0x03（字节 0-1）
+  写后 2 字节：mask = 0xC0（字节 6-7）
+  写全部 8 字节：mask = 0xFF
+```
+
+### param 编码
+
+**Get 操作**：
+```
+param = 0（无参数）
+```
+
+**Put 操作**：
+```
+param = 0（无参数）
+```
+
+**Arithmetic 操作**：
+```
+param | 操作
+──────┼─────────────────
+  0   | ADD（加法）
+  1   | MIN（无符号最小）
+  2   | MINU（有符号最小）
+  3   | MAX（无符号最大）
+  4   | MAXU（有符号最大）
+  5-7 | 保留
+```
+
+**Logical 操作**：
+```
+param | 操作
+──────┼──────────
+  0   | XOR
+  1   | OR
+  2   | AND
+  3   | SWAP
+  4-7 | 保留
+```
+
+**Acquire 操作**（阶段 6）：
+```
+param | 权限
+──────┼──────────────────
+  0   | NtoB（无→块）
+  1   | NtoT（无→独占）
+  2   | BtoT（块→独占）
+  3-7 | 保留
+```
+
+---
+
+* Channel D（响应）：完整定义
+
+## 字段定义
+
+| 字段名 | 位宽 | 类型 | 说明 |
+|--------|------|------|------|
+| opcode | 3 | UInt | 响应类型（0-7） |
+| param | 2 | UInt | 响应参数 |
+| size | 3 | UInt | 返回数据大小 |
+| source | idBits | UInt | 对应请求的 source ID |
+| sink | 1 | UInt | 返回 ID（通常为 0） |
+| denied | 1 | Bool | 访问是否被拒绝 |
+| data | 64 | UInt | 读返回数据 |
+| corrupt | 1 | Bool | 数据是否损坏（通常为 0） |
+
+## 操作码定义
+
+### UH 层操作码（阶段 2 实现）
+
+| 操作 | 码值 | 阶段 2 | 说明 |
+|------|------|--------|------|
+| AccessAck | 0 | ✓ | 写完成确认 |
+| AccessAckData | 1 | ✓ | 读完成+数据 |
+| HintAck | 2 | ⊗ | 预取确认（阶段 6） |
+
+### TL-C 层操作码（阶段 6 实现）
+
+| 操作 | 码值 | 阶段 2 | 说明 |
+|------|------|--------|------|
+| Grant | ?  | ⊗ | 一致性 grant（阶段 6） |
+| GrantData | ? | ⊗ | Grant+数据（阶段 6） |
+| Probe | ?  | ⊗ | 一致性 probe（阶段 6） |
+
+## 握手规则
+
+同 Channel A
+
+## 字段约束
+
+### data 字段
+
+```
+对于 AccessAckData：
+  低 (size+1)*8 位有效
+  高位可为任意值
+
+示例（读 4 字节，size=2）：
+  data = 0x????DEADBEEF
+  高 32 位无关，低 32 位为返回数据
+```
+
+### denied 字段
+
+```
+denied = 0：访问成功
+denied = 1：访问被拒绝（无权限、非法地址等）
+
+阶段 2：
+  ✓ 返回 denied=1 表示不支持的操作
+  例：Acquire 操作返回 denied=1
+```
+
+### param 字段
+
+**AccessAck**：
+```
+param = 0（无参数）
+```
+
+**AccessAckData**：
+```
+param = 0（无参数）
+```
+
+**Grant**（阶段 6）：
+```
+param | 权限状态
+──────┼──────────────────
+  0   | 无权限
+  1   | 读权限
+  2   | 写权限
+  3   | 读+写权限
+```
+
+---
+
+* Channel E（确认）：完整定义
+
+## 字段定义
+
+| 字段名 | 位宽 | 类型 | 说明 |
+|--------|------|------|------|
+| sink | 1 | UInt | 确认哪个 D 通道（通常为 0） |
+
+## 握手规则
+
+同 Channel A、D
+
+## 实现状态
+
+**阶段 2**：
+```
+Channel E 可选
+  - 如果实现：用于 HintAck 确认
+  - 如果不实现：简化设计（建议不实现）
+```
+
+**阶段 6**：
+```
+Channel E 必须
+  - 用于 Grant/GrantData 确认
+  - 用于 Release/ReleaseAck 确认
+```
+
+---
+
+* 协议规则
+
+## 请求-响应对应
+
+**基本规则**：
+```
+1. 每个 Channel A 请求必须收到恰好一个 Channel D 响应
+2. 响应通过 (source, opcode) 匹配请求
+3. 响应可以不按请求顺序返回（乱序）
+```
+
+## 对应关系矩阵
+
+| Channel A opcode | 对应 D opcode | 返回数据 | 阶段 2 |
+|------------------|---------------|---------|--------|
+| Get (4) | AccessAckData (1) | 是 | ✓ |
+| PutFullData (0) | AccessAck (0) | 否 | ✓ |
+| PutPartial (1) | AccessAck (0) | 否 | ✓ |
+| Arithmetic (2) | AccessAckData (1) | 是 | ✓ |
+| Logical (3) | AccessAckData (1) | 是 | ✓ |
+| Intent (5) | HintAck (2) | 否 | ⊗ |
+| AcquireBlock (6) | Grant/GrantData | 可能 | ⊗ |
+| AcquirePerm (7) | Grant/GrantData | 可能 | ⊗ |
+
+## 乱序响应处理
+
+**要求**：
+```
+1. Manager 必须能处理乱序的 Channel D 响应
+2. 通过 source ID 确定响应对应的请求
+3. 对于 Load：必须能重新排序，确保程序序正确性
+4. 对于 Store：通常不需要返回数据
+```
+
+**示例**：
+```
+时刻  请求           响应
+  0   Get(id=0)  →
+  1   Get(id=1)  →
+  2                ← AccessAckData(id=1)  [乱序！]
+  3   Get(id=2)  →
+  4                ← AccessAckData(id=0)
+  5                ← AccessAckData(id=2)
+```
+
+## 背压处理
+
+**Channel A 背压**：
+```
+当 a_ready=0 时：
+  - Manager 不能发送新请求
+  - 必须保持当前请求所有字段稳定
+  - 一旦 a_ready=1，握手立即发生
+```
+
+**Channel D 背压**：
+```
+当 d_ready=0 时：
+  - Slave 不能发送新响应
+  - 必须保持当前响应所有字段稳定
+  - 一旦 d_ready=1，握手立即发生
+```
+
+---
+
+* 阶段 2 实现说明
+
+## 实现的操作码
+
+✅ **完整实现**：
+- Get
+- PutFullData、PutPartial
+- Arithmetic（所有参数）
+- Logical（所有参数）
+
+## 不实现的操作码
+
+❌ **阶段 2 不实现**（返回 denied）：
+- Intent（预取提示）
+- AcquireBlock、AcquirePerm（一致性）
+
+**处理方式**：
+```scala
+when(io.tl_a.bits.opcode === TLOpcode.AcquireBlock) {
+  io.tl_d.bits.opcode := TLOpcode.AccessAck
+  io.tl_d.bits.denied := 1.B  // ← 告诉客户端不支持
+}
+```
+
+## 忽略的字段
+
+⊗ **阶段 2 忽略**（实现中不使用）：
+- grow、shrink、prune（权限相关）
+- param 中的一致性参数（Acquire 相关）
+
+**处理方式**：
+```scala
+// 完全忽略这些字段
+val grow = io.tl_a.bits.grow  // ← 不用
+val shrink = io.tl_a.bits.shrink  // ← 不用
+// 实现中不涉及
+```
+
+---
+
+* Chisel 类型定义框架
+
+## Channel A 类型
+
+```scala
+class TileLinkA(implicit p: TileLinkParams) extends Bundle {
+  val opcode  = UInt(3.W)
+  val param   = UInt(3.W)
+  val size    = UInt(3.W)
+  val source  = UInt(p.idBits.W)
+  val address = UInt(64.W)
+  val mask    = UInt(8.W)
+  val data    = UInt(64.W)
+  val corrupt = Bool()
+}
+```
+
+## Channel D 类型
+
+```scala
+class TileLinkD(implicit p: TileLinkParams) extends Bundle {
+  val opcode = UInt(3.W)
+  val param  = UInt(2.W)
+  val size   = UInt(3.W)
+  val source = UInt(p.idBits.W)
+  val sink   = UInt(1.W)
+  val denied = Bool()
+  val data   = UInt(64.W)
+  val corrupt = Bool()
+}
+```
+
+## Channel E 类型
+
+```scala
+class TileLinkE(implicit p: TileLinkParams) extends Bundle {
+  val sink = UInt(1.W)
+}
+```
+
+## 完整接口
+
+```scala
+class TileLinkC(implicit p: TileLinkParams) extends Bundle {
+  val a = Decoupled(new TileLinkA)
+  val d = Flipped(Decoupled(new TileLinkD))
+  // Channel E 阶段 2 可选
+}
+```
+
+---
+
+* 升级路径（阶段 2 → 6）
+
+## 现在（阶段 2）
+
+```
+MyCoreTop
+  │
+  ├─ TL-C 接口（完整定义）
+  │
+  └─ TL-UH 实现（子集）
+      ├─ ✓ Get、Put*、Arithmetic、Logical
+      ├─ ⊗ Acquire*、Release、Probe
+      └─ ⊗ 权限管理（grow/shrink）
+```
+
+## 阶段 6（双核）
+
+```
+MyCoreTop (改动最小)
+  │
+  ├─ TL-C 接口（相同定义）
+  │
+  └─ TL-C 完整实现（扩充）
+      ├─ ✓ Get、Put*、Arithmetic、Logical（保持）
+      ├─ ✓ Acquire*、Release、Probe（新增）
+      ├─ ✓ 权限管理（新增）
+      └─ ✓ 一致性状态机（新增）
+```
+
+**关键**：MyCoreTop 的接口不变！
+
+---
+
+* 验证检查清单
+
+- [ ] 所有操作码编码无冲突
+- [ ] 请求-响应对应关系完整
+- [ ] 字段宽度计算正确
+- [ ] 握手规则清晰
+- [ ] 乱序处理规则明确
+- [ ] 背压传播规则清晰
+- [ ] 阶段 2 vs 6 标注无误
+
+---
+

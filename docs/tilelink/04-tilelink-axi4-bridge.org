@@ -1,0 +1,819 @@
+#+TITLE: TileLink → AXI4 桥设计
+#+DATE: 2026-11-22
+#+STARTUP: overview
+
+* 概述
+
+本文档描述 TileLink → AXI4 桥的设计，包括：
+- TileLink 和 AXI4 协议对比
+- TL-UH → AXI4 桥实现（阶段 2）
+- TL-C → AXI4 桥升级（阶段 6）
+- 乱序处理和 ID 映射
+
+---
+
+* 第 1 章：协议对比
+
+## 1.1 TileLink 通道
+
+| 通道 | 方向 | 功能 |
+|------|------|------|
+| Channel A | Manager → Slave | 请求（Get、Put、Acquire 等） |
+| Channel D | Slave → Manager | 响应（Data、Ack、Grant 等） |
+| Channel E | Manager → Slave | Grant 确认（可选） |
+
+**握手**：Ready-Valid
+
+---
+
+## 1.2 AXI4 通道
+
+| 通道 | 方向 | 功能 |
+|------|------|------|
+| AW | Master → Slave | 写地址 |
+| W | Master → Slave | 写数据 |
+| B | Slave → Master | 写响应 |
+| AR | Master → Slave | 读地址 |
+| R | Slave → Master | 读数据 |
+
+**握手**：VALID-READY
+
+---
+
+## 1.3 关键差异
+
+### 1.3.1 请求-响应结构
+
+**TileLink**：
+- 请求和响应在不同通道（A、D）
+- 一次请求 → 一次响应
+- 通过 `source` 匹配
+
+**AXI4**：
+- 读：AR → R
+- 写：AW + W → B
+- 通过 `ID` 匹配
+
+### 1.3.2 数据传输
+
+**TileLink**：
+- 单次传输（一个 beat）
+- dataBits：64 或 128
+
+**AXI4**：
+- 支持 burst（多个 beat）
+- 数据宽度：32/64/128/256
+
+### 1.3.3 原子操作
+
+**TileLink**：
+- 原生支持：Arithmetic、Logical
+- 单次操作，返回旧值
+
+**AXI4**：
+- 无原生原子操作
+- 需要 AXI4-Atomic 扩展
+
+---
+
+* 第 2 章：TL-UH → AXI4 桥（阶段 2）
+
+## 2.1 设计目标
+
+**功能**：
+- 将 TL-UH 请求转换为 AXI4 事务
+- 支持 Get、PutFullData、PutPartialData
+- 支持 Arithmetic、Logical（需要 AXI4-Atomic）
+- 处理乱序响应
+
+**约束**：
+- TileLink dataBits = 64
+- AXI4 DATA_WIDTH = 64
+- 单 beat 传输（AWLEN=0、ARLEN=0）
+
+---
+
+## 2.2 操作转换规则
+
+### 2.2.1 Get → AXI4 读
+
+**TileLink Channel A**：
+```
+opcode  = Get (4)
+size    = log2(字节数)
+address = 读地址
+source  = 请求 ID
+```
+
+**AXI4 AR**：
+```
+ARID    = source
+ARADDR  = address
+ARLEN   = 0  // 单 beat
+ARSIZE  = size  // 直接映射
+ARBURST = INCR (1)
+ARLOCK  = 0  // 非锁定
+ARCACHE = 0  // Device
+ARPROT  = 0
+```
+
+**AXI4 R**：
+```
+RID     = ARID
+RDATA   = 读数据
+RRESP   = OKAY (0) / SLVERR (2)
+RLAST   = 1  // 单 beat
+```
+
+**TileLink Channel D**：
+```
+opcode  = AccessAckData (1)
+source  = RID
+data    = RDATA
+denied  = (RRESP != OKAY)
+```
+
+---
+
+### 2.2.2 PutFullData → AXI4 写
+
+**TileLink Channel A**：
+```
+opcode  = PutFullData (0)
+size    = log2(字节数)
+address = 写地址
+source  = 请求 ID
+mask    = 全 1
+data    = 写数据
+```
+
+**AXI4 AW**：
+```
+AWID    = source
+AWADDR  = address
+AWLEN   = 0
+AWSIZE  = size
+AWBURST = INCR
+AWLOCK  = 0
+AWCACHE = 0
+AWPROT  = 0
+```
+
+**AXI4 W**：
+```
+WDATA   = data
+WSTRB   = mask（全 1）
+WLAST   = 1
+```
+
+**AXI4 B**：
+```
+BID     = AWID
+BRESP   = OKAY / SLVERR
+```
+
+**TileLink Channel D**：
+```
+opcode  = AccessAck (0)
+source  = BID
+denied  = (BRESP != OKAY)
+```
+
+---
+
+### 2.2.3 PutPartialData → AXI4 写
+
+与 PutFullData 相同，但：
+```
+WSTRB = mask（部分为 1）
+```
+
+---
+
+### 2.2.4 Arithmetic/Logical → AXI4-Atomic
+
+**TileLink Channel A**：
+```
+opcode  = ArithmeticData (2) / LogicalData (3)
+param   = Arithmetic: MIN 0 / MAX 1 / MINU 2 / MAXU 3 / ADD 4
+          Logical:    XOR 0 / OR 1 / AND 2 / SWAP 3
+address = 目标地址
+data    = 操作数
+```
+
+**AXI4-Atomic AR**：
+```
+ARID     = source
+ARADDR   = address
+ARLEN    = 0
+ARSIZE   = size
+ARATOMIC = 映射 TileLink param（具体编码待对照 AXI 原子事务规范确认，此处不写死比特值）
+  ADD / MIN / MAX / MINU / MAXU / XOR / OR / AND / SWAP 各自对应一种原子操作类型
+```
+
+**问题**：AXI4-Atomic 不是所有 AXI4 Slave 都支持
+
+**替代方案**：
+1. 如果 Slave 不支持原子操作，返回 `denied=1`
+2. 或者在桥中实现软件模拟（读-修改-写）
+
+---
+
+## 2.3 模块结构
+
+### 接口定义
+
+```scala
+class TileLink2AXI4Bridge(implicit tlp: TileLinkParams, axip: AXI4Params)
+  extends Module {
+  val io = IO(new Bundle {
+    val tl = Flipped(new TileLinkC)
+    val axi = new AXI4
+  })
+}
+```
+
+### 内部模块
+
+```
+TileLink2AXI4Bridge
+  ├─ RequestQueue（请求队列）
+  ├─ ReadPath（读路径）
+  │   ├─ AR 通道
+  │   └─ R 通道
+  ├─ WritePath（写路径）
+  │   ├─ AW 通道
+  │   ├─ W 通道
+  │   └─ B 通道
+  └─ IDMapper（ID 映射表）
+```
+
+---
+
+## 2.4 读路径实现
+
+### AR 通道
+
+```scala
+// TileLink Channel A → AXI4 AR
+val is_read = io.tl.a.bits.opcode === TLOpcodeA.Get
+
+io.axi.ar.valid := io.tl.a.valid && is_read
+io.axi.ar.bits.id := io.tl.a.bits.source
+io.axi.ar.bits.addr := io.tl.a.bits.address
+io.axi.ar.bits.len := 0.U  // 单 beat
+io.axi.ar.bits.size := io.tl.a.bits.size
+io.axi.ar.bits.burst := 1.U  // INCR
+io.axi.ar.bits.lock := 0.U
+io.axi.ar.bits.cache := 0.U  // Device
+io.axi.ar.bits.prot := 0.U
+
+// 握手
+when(is_read && io.axi.ar.ready) {
+  io.tl.a.ready := true.B
+}
+```
+
+### R 通道
+
+```scala
+// AXI4 R → TileLink Channel D
+io.axi.r.ready := io.tl.d.ready
+
+io.tl.d.valid := io.axi.r.valid
+io.tl.d.bits.opcode := TLOpcodeD.AccessAckData
+io.tl.d.bits.source := io.axi.r.bits.id
+io.tl.d.bits.data := io.axi.r.bits.data
+io.tl.d.bits.denied := io.axi.r.bits.resp =/= 0.U  // OKAY=0
+io.tl.d.bits.corrupt := false.B
+io.tl.d.bits.size := 0.U  // 可选
+```
+
+---
+
+## 2.5 写路径实现
+
+### 状态机
+
+```scala
+object WriteState extends ChiselEnum {
+  val sIdle = Value
+  val sAW   = Value  // 发送 AW
+  val sW    = Value  // 发送 W
+  val sB    = Value  // 等待 B
+}
+
+val wstate = RegInit(WriteState.sIdle)
+val wreq = Reg(new TileLinkA)
+```
+
+### AW + W 通道
+
+```scala
+val is_write = io.tl.a.bits.opcode === TLOpcodeA.PutFullData ||
+               io.tl.a.bits.opcode === TLOpcodeA.PutPartialData
+
+// 状态机
+switch(wstate) {
+  is(WriteState.sIdle) {
+    when(io.tl.a.fire && is_write) {
+      wreq := io.tl.a.bits
+      wstate := WriteState.sAW
+    }
+  }
+
+  is(WriteState.sAW) {
+    when(io.axi.aw.fire) {
+      wstate := WriteState.sW
+    }
+  }
+
+  is(WriteState.sW) {
+    when(io.axi.w.fire) {
+      wstate := WriteState.sB
+    }
+  }
+
+  is(WriteState.sB) {
+    when(io.axi.b.fire) {
+      wstate := WriteState.sIdle
+    }
+  }
+}
+
+// AW 通道
+io.axi.aw.valid := wstate === WriteState.sAW
+io.axi.aw.bits.id := wreq.source
+io.axi.aw.bits.addr := wreq.address
+io.axi.aw.bits.len := 0.U
+io.axi.aw.bits.size := wreq.size
+io.axi.aw.bits.burst := 1.U
+io.axi.aw.bits.lock := 0.U
+io.axi.aw.bits.cache := 0.U
+io.axi.aw.bits.prot := 0.U
+
+// W 通道
+io.axi.w.valid := wstate === WriteState.sW
+io.axi.w.bits.data := wreq.data
+io.axi.w.bits.strb := wreq.mask
+io.axi.w.bits.last := true.B
+```
+
+### B 通道
+
+```scala
+// AXI4 B → TileLink Channel D
+io.axi.b.ready := io.tl.d.ready
+
+io.tl.d.valid := wstate === WriteState.sB && io.axi.b.valid
+io.tl.d.bits.opcode := TLOpcodeD.AccessAck
+io.tl.d.bits.source := io.axi.b.bits.id
+io.tl.d.bits.denied := io.axi.b.bits.resp =/= 0.U
+```
+
+---
+
+## 2.6 ID 映射表
+
+### 设计目的
+
+**问题**：
+- TileLink source：4 bit（0-15）
+- AXI4 ID：可能更宽（例：8 bit）
+- 需要双向映射
+
+**映射表**：
+```
+TL source  ←→  AXI4 ID
+     0     ←→     0
+     1     ←→     1
+    ...         ...
+    15     ←→    15
+```
+
+### 简化实现（直接映射）
+
+```scala
+// 如果 TileLink sourceBits ≤ AXI4 ID_WIDTH，直接映射
+io.axi.ar.bits.id := io.tl.a.bits.source
+io.axi.aw.bits.id := io.tl.a.bits.source
+
+io.tl.d.bits.source := Mux(is_read_resp,
+                           io.axi.r.bits.id,
+                           io.axi.b.bits.id)
+```
+
+---
+
+## 2.7 乱序处理
+
+### AXI4 乱序响应
+
+**AXI4 规范**：
+- 读响应可以乱序（通过 RID 匹配）
+- 写响应可以乱序（通过 BID 匹配）
+
+**TileLink 桥无需额外处理**：
+- TileLink 本身支持乱序
+- 直接透传 ID
+
+---
+
+## 2.8 背压处理
+
+### Channel A 背压
+
+```scala
+// TileLink Channel A 背压条件：
+val can_accept_read = io.axi.ar.ready
+val can_accept_write = wstate === WriteState.sIdle
+
+io.tl.a.ready := Mux(is_read, can_accept_read, can_accept_write)
+```
+
+### Channel D 背压
+
+```scala
+// TileLink Channel D 背压条件：
+val can_send_read_resp = io.axi.r.valid
+val can_send_write_resp = wstate === WriteState.sB && io.axi.b.valid
+
+io.tl.d.valid := can_send_read_resp || can_send_write_resp
+```
+
+---
+
+## 2.9 数据宽度转换
+
+### 场景 1：TileLink 64 bit → AXI4 64 bit
+
+**直接映射**：
+```scala
+io.axi.w.bits.data := io.tl.a.bits.data
+io.tl.d.bits.data := io.axi.r.bits.data
+```
+
+### 场景 2：TileLink 64 bit → AXI4 128 bit
+
+**合并**：
+```scala
+// 两次 TileLink 请求 → 一次 AXI4 burst
+// 需要状态机和缓冲
+```
+
+### 场景 3：TileLink 128 bit → AXI4 64 bit
+
+**拆分**：
+```scala
+// 一次 TileLink 请求 → 两次 AXI4 burst
+// 需要状态机和缓冲
+```
+
+**阶段 2 简化**：
+- TileLink dataBits = 64
+- AXI4 DATA_WIDTH = 64
+- 无需转换
+
+---
+
+* 第 3 章：TL-C → AXI4 桥升级（阶段 6）
+
+## 3.1 设计目标
+
+**新增功能**：
+- Acquire → AXI-ACE
+- Release → 释放信号
+- Probe → Snoop 请求
+- Grant → 一致性响应
+
+**目标总线**：
+- AXI4-ACE（ARM Coherent Extensions）
+- 或 AXI4 + 自定义一致性扩展
+
+---
+
+## 3.2 TL-C 新操作转换
+
+### 3.2.1 AcquireBlock → AXI-ACE
+
+**TileLink Channel A**：
+```
+opcode = AcquireBlock (6)
+param  = grow 权限（NtoB、NtoT、BtoT）
+address = 块地址
+source = 请求 ID
+```
+
+**AXI-ACE AR**：
+```
+ARID     = source
+ARADDR   = address
+ARSNOOP  = 映射 TileLink param
+  NtoB → ARSNOOP = ReadOnce (0)
+  NtoT → ARSNOOP = ReadShared (1)
+  BtoT → ARSNOOP = ReadUnique (7)
+ARDOMAIN = Inner (1)  // 一致性域
+```
+
+**AXI-ACE R + 一致性响应**：
+```
+RID    = ARID
+RDATA  = 块数据
+RRESP  = OKAY / EXOKAY
+```
+
+**TileLink Channel D**：
+```
+opcode = GrantData (5)
+source = RID
+data   = RDATA
+param  = 授予的权限
+```
+
+---
+
+### 3.2.2 Release → AXI-ACE
+
+**TileLink Channel C**（新增通道）：
+```
+opcode  = Release (6)
+param   = shrink 权限（TtoN、BtoN）
+address = 块地址
+data    = 块数据（如果是脏块）
+```
+
+**AXI-ACE AW**：
+```
+AWID     = source
+AWADDR   = address
+AWSNOOP  = WriteBack (3) / Evict (4)
+AWDOMAIN = Inner (1)
+```
+
+---
+
+### 3.2.3 Probe → Snoop 请求
+
+**AXI-ACE AC**（Snoop 地址通道）：
+```
+ACADDR  = 探测地址
+ACSNOOP = SnopShared / SnopUnique / SnopClean
+```
+
+**TileLink Channel B**（新增通道）：
+```
+opcode  = Probe (6)
+param   = 探测类型
+address = ACADDR
+```
+
+**TileLink Channel C**（Probe 响应）：
+```
+opcode  = ProbeAck / ProbeAckData (7)
+param   = 权限状态
+data    = 块数据（如果需要）
+```
+
+**AXI-ACE CR**（Snoop 响应）：
+```
+CRRESP = 映射 TileLink param
+```
+
+---
+
+## 3.3 升级策略
+
+### 增量设计
+
+**阶段 2**：
+- TL-UH → AXI4
+- 5 个操作（Get、Put、Arithmetic、Logical）
+
+**阶段 6（增量添加）**：
+- 保留阶段 2 的转换逻辑
+- 新增 TL-C → AXI-ACE 转换
+- 新增 Channel B/C 处理
+
+### 模块结构
+
+```
+TileLink2AXI4Bridge (阶段 6)
+  ├─ UH Path (阶段 2 逻辑) ← 保留
+  │   ├─ Get → AR
+  │   ├─ Put → AW+W
+  │   └─ Arithmetic/Logical
+  │
+  └─ C Path (阶段 6 新增)
+      ├─ Acquire → ACE AR
+      ├─ Release → ACE AW
+      ├─ Probe ← ACE AC
+      └─ Grant → TL-D
+```
+
+---
+
+## 3.4 兼容性
+
+### 接口兼容
+
+**MyCoreTop 接口不变**：
+```scala
+// 阶段 2 和阶段 6 相同
+class MyCoreTop(...) extends Module {
+  val io = IO(new Bundle {
+    val imem = new TileLinkC  // ← 完全相同
+    val dmem = new TileLinkC  // ← 完全相同
+  })
+}
+```
+
+### 桥接口变化
+
+```scala
+// 阶段 2
+class TileLink2AXI4Bridge extends Module {
+  val io = IO(new Bundle {
+    val tl = Flipped(new TileLinkC)  // 只使用 A/D 通道
+    val axi = new AXI4
+  })
+}
+
+// 阶段 6（扩展）
+class TileLink2AXI4ACEBridge extends Module {
+  val io = IO(new Bundle {
+    val tl = Flipped(new TileLinkC)  // 使用 A/B/C/D/E 通道
+    val axi = new AXI4ACE  // ACE 扩展
+  })
+}
+```
+
+---
+
+* 第 4 章：验证策略
+
+## 4.1 协议合规测试
+
+### TileLink → AXI4 转换测试
+
+```scala
+"TileLink2AXI4 Bridge" should "convert Get to AXI4 read" in {
+  test(new TileLink2AXI4Bridge) { dut =>
+    // TileLink Get 请求
+    dut.io.tl.a.valid.poke(true.B)
+    dut.io.tl.a.bits.opcode.poke(TLOpcodeA.Get)
+    dut.io.tl.a.bits.address.poke(0x80000000L.U)
+    dut.io.tl.a.bits.source.poke(5.U)
+    dut.io.tl.a.bits.size.poke(3.U)  // 8 字节
+    dut.clock.step()
+
+    // 检查 AXI4 AR
+    dut.io.axi.ar.valid.expect(true.B)
+    dut.io.axi.ar.bits.id.expect(5.U)
+    dut.io.axi.ar.bits.addr.expect(0x80000000L.U)
+    dut.io.axi.ar.bits.len.expect(0.U)  // 单 beat
+    dut.io.axi.ar.bits.size.expect(3.U)
+
+    // AXI4 R 响应
+    dut.io.axi.ar.ready.poke(true.B)
+    dut.clock.step()
+
+    dut.io.axi.r.valid.poke(true.B)
+    dut.io.axi.r.bits.id.poke(5.U)
+    dut.io.axi.r.bits.data.poke(0xDEADBEEFL.U)
+    dut.io.axi.r.bits.resp.poke(0.U)  // OKAY
+    dut.io.axi.r.bits.last.poke(true.B)
+    dut.clock.step()
+
+    // 检查 TileLink Channel D
+    dut.io.tl.d.valid.expect(true.B)
+    dut.io.tl.d.bits.opcode.expect(TLOpcodeD.AccessAckData)
+    dut.io.tl.d.bits.source.expect(5.U)
+    dut.io.tl.d.bits.data.expect(0xDEADBEEFL.U)
+    dut.io.tl.d.bits.denied.expect(false.B)
+  }
+}
+```
+
+---
+
+## 4.2 乱序响应测试
+
+```scala
+"TileLink2AXI4 Bridge" should "handle out-of-order responses" in {
+  test(new TileLink2AXI4Bridge) { dut =>
+    // 发送 3 个读请求
+    for (i <- 0 until 3) {
+      dut.io.tl.a.valid.poke(true.B)
+      dut.io.tl.a.bits.opcode.poke(TLOpcodeA.Get)
+      dut.io.tl.a.bits.source.poke(i.U)
+      dut.io.axi.ar.ready.poke(true.B)
+      dut.clock.step()
+    }
+
+    // 乱序返回：id=1, id=0, id=2
+    val respOrder = Seq(1, 0, 2)
+    for (id <- respOrder) {
+      dut.io.axi.r.valid.poke(true.B)
+      dut.io.axi.r.bits.id.poke(id.U)
+      dut.io.axi.r.bits.data.poke((0x100 + id).U)
+      dut.io.tl.d.ready.poke(true.B)
+      dut.clock.step()
+
+      // 验证 TileLink 响应 ID 正确
+      dut.io.tl.d.bits.source.expect(id.U)
+      dut.io.tl.d.bits.data.expect((0x100 + id).U)
+    }
+  }
+}
+```
+
+---
+
+## 4.3 性能测试
+
+### 吞吐测试
+
+```scala
+"TileLink2AXI4 Bridge" should "sustain high throughput" in {
+  test(new TileLink2AXI4Bridge) { dut =>
+    val numReqs = 1000
+
+    fork {
+      // 发送线程
+      for (i <- 0 until numReqs) {
+        dut.io.tl.a.valid.poke(true.B)
+        dut.io.tl.a.bits.opcode.poke(TLOpcodeA.Get)
+        dut.io.tl.a.bits.source.poke((i % 16).U)
+        while(!dut.io.tl.a.ready.peek().litToBoolean) {
+          dut.clock.step()
+        }
+        dut.clock.step()
+      }
+    }.fork {
+      // 接收线程
+      for (i <- 0 until numReqs) {
+        dut.io.axi.r.valid.poke(true.B)
+        dut.io.axi.r.bits.id.poke((i % 16).U)
+        dut.io.axi.r.bits.data.poke(i.U)
+        while(!dut.io.axi.r.ready.peek().litToBoolean) {
+          dut.clock.step()
+        }
+        dut.clock.step()
+      }
+    }.join()
+
+    // 计算吞吐
+    val cycles = dut.clock.now
+    val throughput = numReqs.toDouble / cycles
+    println(f"Throughput: $throughput%.2f req/cycle")
+  }
+}
+```
+
+---
+
+* 总结
+
+## TL-UH → AXI4 桥（阶段 2）
+
+**操作转换**：
+- Get → AR + R
+- PutFullData/PutPartialData → AW + W + B
+- Arithmetic/Logical → AXI4-Atomic（或返回 denied）
+
+**关键设计**：
+- 写路径状态机（AW → W → B）
+- 直接 ID 映射
+- 乱序透传
+
+**约束**：
+- 单 beat 传输（AWLEN=0、ARLEN=0）
+- dataBits = 64（无宽度转换）
+
+## TL-C → AXI-ACE 桥（阶段 6）
+
+**新增转换**：
+- AcquireBlock → ACE AR（ARSNOOP）
+- Release → ACE AW（AWSNOOP）
+- Probe ← ACE AC（Snoop 请求）
+- Grant → TL-D（一致性响应）
+
+**升级策略**：
+- 保留阶段 2 逻辑
+- 增量添加 TL-C 转换
+- 模块化设计
+
+## 验证要点
+
+**单元测试**：
+- 协议转换正确性
+- 乱序响应处理
+- 背压处理
+
+**集成测试**：
+- MyCoreTop + 桥 + AXI4 内存
+- rv64ui-p 测试
+- 性能测试（吞吐、延迟）
+
+---
+

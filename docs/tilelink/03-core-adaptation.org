@@ -1,0 +1,832 @@
+#+TITLE: 核心接口 TileLink 适配设计
+#+DATE: 2026-11-22
+#+STARTUP: overview
+
+* 概述
+
+本文档描述 MyCoreTop 内部模块的 TileLink 适配设计：
+- Frontend（取指）：SimpleMemIO → TileLink
+- LSU（访存）：SimpleMemIO → TileLink
+- 乱序响应处理
+- 时序影响分析
+
+---
+
+* 第 1 章：SimpleMemIO 现状分析
+
+## 1.1 SimpleMemIO 接口定义
+
+### 当前实现
+
+```scala
+class SimpleMemIO extends Bundle {
+  val req = Decoupled(new MemReq)
+  val resp = Flipped(Valid(new MemResp))
+}
+
+class MemReq extends Bundle {
+  val addr = UInt(64.W)
+  val data = UInt(64.W)
+  val fcn = UInt(2.W)  // 0=Load, 1=Store
+  val typ = UInt(3.W)  // 0=Byte, 1=Half, 2=Word, 3=Double
+}
+
+class MemResp extends Bundle {
+  val data = UInt(64.W)
+}
+```
+
+### 时序特性
+
+**顺序响应**：
+```
+时钟：   0    1    2    3    4    5
+        ──────────────────────────────
+req     ─┐ ┌───┐ ┌─────────────────
+         └─┘   └─┘
+resp        ──┐    ──┐
+               └────┘  └──────────────
+```
+
+**特点**：
+- 响应与请求严格按序
+- 不支持乱序
+- 不支持多个在途请求
+
+---
+
+## 1.2 局限性
+
+### 带宽利用不足
+
+**顺序访问导致空闲周期**：
+```
+Load1 req → [等待 2 周期] → Load1 resp
+  ↓ 此时不能发送 Load2
+Load2 req → [等待 2 周期] → Load2 resp
+```
+
+**改进**：乱序 + 多请求在途
+```
+Load1 req → Load2 req → Load1 resp → Load2 resp
+            ↑ 无需等待
+```
+
+### 不支持原子操作
+
+SimpleMemIO 没有原子操作字段，LSU 的 AMO 指令需要软件模拟。
+
+### 不支持 MMIO 区分
+
+SimpleMemIO 没有区分可缓存/不可缓存访问。
+
+---
+
+* 第 2 章：Frontend TileLink 适配
+
+## 2.1 设计目标
+
+**功能**：
+- 取指令（8 字节对齐，doubleword）
+- 支持重定向（分支预测错误）
+- 处理非对齐指令
+
+**性能**：
+- 保持 2 条指令/周期的吞吐
+- 减少取指延迟
+
+---
+
+## 2.2 接口改造
+
+### 原接口（SimpleMemIO）
+
+```scala
+class FrontEnd(implicit p: CoreParams) extends Module {
+  val io = IO(new Bundle {
+    val imem = new SimpleMemIO  // ← 旧接口
+    val f2_btb_resp = Output(new BtbResp)
+    val f2_valid = Output(Bool())
+    ...
+  })
+}
+```
+
+### 新接口（TileLink）
+
+```scala
+class FrontEnd(implicit p: CoreParams, tlp: TileLinkParams) extends Module {
+  val io = IO(new Bundle {
+    val imem = new TileLinkC  // ← 新接口
+    val f2_btb_resp = Output(new BtbResp)
+    val f2_valid = Output(Bool())
+    ...
+  })
+}
+```
+
+---
+
+## 2.3 请求生成逻辑
+
+### 原逻辑（SimpleMemIO）
+
+```scala
+// Frontend.scala (简化)
+val fetch_pc = RegInit(0x80000000L.U(64.W))
+
+io.imem.req.valid := !stall
+io.imem.req.bits.addr := fetch_pc
+io.imem.req.bits.fcn := 0.U  // Load
+io.imem.req.bits.typ := 3.U  // 8 字节
+```
+
+### 新逻辑（TileLink）
+
+```scala
+// TileLink Channel A
+io.imem.a.valid := !stall
+io.imem.a.bits.opcode := TLOpcodeA.Get
+io.imem.a.bits.param := 0.U
+io.imem.a.bits.size := 3.U  // log2(8) = 3
+io.imem.a.bits.source := source_id
+io.imem.a.bits.address := fetch_pc & ~7.U  // 8 字节对齐
+io.imem.a.bits.mask := 0xFF.U
+io.imem.a.bits.data := 0.U  // 读操作无关
+io.imem.a.bits.corrupt := false.B
+```
+
+---
+
+## 2.4 响应处理逻辑
+
+### 原��辑（SimpleMemIO）
+
+```scala
+val f2_inst_pack = io.imem.resp.bits.data.asTypeOf(Vec(2, UInt(32.W)))
+val f2_valid = io.imem.resp.valid
+```
+
+### 新逻辑（TileLink）
+
+```scala
+// TileLink Channel D
+io.imem.d.ready := true.B  // 总是准备好接收
+
+val f2_inst_pack = Wire(Vec(2, UInt(32.W)))
+val f2_valid = io.imem.d.valid && !io.imem.d.bits.denied
+
+when(io.imem.d.fire) {
+  val doubleword = io.imem.d.bits.data
+  f2_inst_pack(0) := doubleword(31, 0)
+  f2_inst_pack(1) := doubleword(63, 32)
+}
+```
+
+---
+
+## 2.5 source ID 管理
+
+### 单请求在途（简化版）
+
+```scala
+val source_id = 0.U  // 固定为 0
+
+// 因为 Frontend 是顺序的，一次只有一个取指请求
+```
+
+### 多请求在途（优化版，可选）
+
+```scala
+val source_id = RegInit(0.U(log2Ceil(4).W))  // 最多 4 个在途
+val pending = RegInit(VecInit(Seq.fill(4)(false.B)))
+
+// 分配 source ID
+when(io.imem.a.fire) {
+  source_id := source_id + 1.U
+  pending(source_id) := true.B
+}
+
+// 释放 source ID
+when(io.imem.d.fire) {
+  pending(io.imem.d.bits.source) := false.B
+}
+
+// 背压：所有 ID 用完
+io.imem.a.valid := !stall && pending.contains(false.B)
+```
+
+---
+
+## 2.6 重定向处理
+
+### 挑战
+
+**问题**：分支预测错误时，需要取消在途的取指请求。
+
+**TileLink 特性**：
+- 请求一旦发送，无法取消
+- 响应必须被接收
+
+### 解决方案：响应丢弃
+
+```scala
+val redirect_valid = io.backend.redirect.valid
+val redirect_pc = io.backend.redirect.bits.pc
+
+// 记录重定向时的 source ID
+val redirect_source = RegInit(VecInit(Seq.fill(4)(false.B)))
+
+when(redirect_valid) {
+  // 标记所有在途请求为"待丢弃"
+  redirect_source := pending
+}
+
+// 响应处理
+when(io.imem.d.fire) {
+  val discard = redirect_source(io.imem.d.bits.source)
+  redirect_source(io.imem.d.bits.source) := false.B
+
+  when(!discard) {
+    // 正常处理
+    f2_inst_pack := io.imem.d.bits.data.asTypeOf(Vec(2, UInt(32.W)))
+    f2_valid := true.B
+  }.otherwise {
+    // 丢弃响应
+    f2_valid := false.B
+  }
+}
+```
+
+---
+
+## 2.7 时序影响
+
+### SimpleMemIO 时序
+
+```
+周期：   0    1    2    3
+        ────────────────────
+req     ─┐       ┐
+         └───────┘
+resp         ──┐
+                └──────────
+         ↑ 2 周期延迟
+```
+
+### TileLink 时序
+
+```
+周期：   0    1    2    3
+        ────────────────────
+a_fire  ─┐       ┐
+         └───────┘
+d_fire       ──┐
+                └──────────
+         ↑ 1-2 周期延迟（取决于内存）
+```
+
+**结论**：时序基本相同，无性能损失
+
+---
+
+* 第 3 章：LSU TileLink 适配
+
+## 3.1 设计目标
+
+**功能**：
+- Load/Store 操作
+- 原子操作（AMO）
+- 乱序响应处理
+- 访存序约束
+
+**性能**：
+- 多个 Load 在途
+- Store 流水化
+- 减少 AMO 延迟
+
+---
+
+## 3.2 接口改造
+
+### 原接口（SimpleMemIO）
+
+```scala
+class LSU(implicit p: CoreParams) extends Module {
+  val io = IO(new Bundle {
+    val dmem = new SimpleMemIO  // ← 旧接口
+    val iss_uop = Flipped(Decoupled(new MicroOp))
+    val ld_resp = Output(Valid(new LsuResp))
+    ...
+  })
+}
+```
+
+### 新接口（TileLink）
+
+```scala
+class LSU(implicit p: CoreParams, tlp: TileLinkParams) extends Module {
+  val io = IO(new Bundle {
+    val dmem = new TileLinkC  // ← 新接口
+    val iss_uop = Flipped(Decoupled(new MicroOp))
+    val ld_resp = Output(Valid(new LsuResp))
+    ...
+  })
+}
+```
+
+---
+
+## 3.3 Load 请求生成
+
+### 原逻辑
+
+```scala
+io.dmem.req.valid := is_load && !blocked
+io.dmem.req.bits.addr := ld_addr
+io.dmem.req.bits.fcn := 0.U  // Load
+io.dmem.req.bits.typ := ld_type
+```
+
+### 新逻辑
+
+```scala
+io.dmem.a.valid := is_load && !blocked && source_avail
+io.dmem.a.bits.opcode := TLOpcodeA.Get
+io.dmem.a.bits.param := 0.U
+io.dmem.a.bits.size := ld_size  // log2(字节数)
+io.dmem.a.bits.source := alloc_source_id
+io.dmem.a.bits.address := ld_addr
+io.dmem.a.bits.mask := ld_mask
+io.dmem.a.bits.data := 0.U
+io.dmem.a.bits.corrupt := false.B
+```
+
+---
+
+## 3.4 Store 请求生成
+
+### 原逻辑
+
+```scala
+io.dmem.req.valid := is_store && committed
+io.dmem.req.bits.addr := st_addr
+io.dmem.req.bits.data := st_data
+io.dmem.req.bits.fcn := 1.U  // Store
+io.dmem.req.bits.typ := st_type
+```
+
+### 新逻辑
+
+```scala
+io.dmem.a.valid := is_store && committed && source_avail
+io.dmem.a.bits.opcode := Mux(st_mask === fullMask,
+                             TLOpcodeA.PutFullData,
+                             TLOpcodeA.PutPartialData)
+io.dmem.a.bits.param := 0.U
+io.dmem.a.bits.size := st_size
+io.dmem.a.bits.source := alloc_source_id
+io.dmem.a.bits.address := st_addr
+io.dmem.a.bits.mask := st_mask
+io.dmem.a.bits.data := st_data
+io.dmem.a.bits.corrupt := false.B
+```
+
+---
+
+## 3.5 AMO 请求生成
+
+### AMO 指令映射
+
+| RISC-V 指令 | TileLink 操作 | param |
+|-------------|---------------|-------|
+| LR.D | Get（预留） | - |
+| SC.D | PutFullData（预留） | - |
+| AMOADD.D | Arithmetic | ADD (4) |
+| AMOSWAP.D | Logical | SWAP (3) |
+| AMOXOR.D | Logical | XOR (0) |
+| AMOOR.D | Logical | OR (1) |
+| AMOAND.D | Logical | AND (2) |
+| AMOMIN.D | Arithmetic | MIN (0) |
+| AMOMAX.D | Arithmetic | MAX (1) |
+| AMOMINU.D | Arithmetic | MINU (2) |
+| AMOMAXU.D | Arithmetic | MAXU (3) |
+
+### 实现
+
+```scala
+val is_amo = uop.uopc === uopAMO_ADD || uop.uopc === uopAMO_XOR || ...
+
+io.dmem.a.valid := is_amo && source_avail
+io.dmem.a.bits.opcode := MuxLookup(uop.uopc, TLOpcodeA.ArithmeticData)(Seq(
+  uopAMO_ADD  -> TLOpcodeA.ArithmeticData,
+  uopAMO_XOR  -> TLOpcodeA.LogicalData,
+  uopAMO_OR   -> TLOpcodeA.LogicalData,
+  uopAMO_AND  -> TLOpcodeA.LogicalData,
+  uopAMO_SWAP -> TLOpcodeA.LogicalData,
+  uopAMO_MIN  -> TLOpcodeA.ArithmeticData,
+  uopAMO_MAX  -> TLOpcodeA.ArithmeticData,
+  uopAMO_MINU -> TLOpcodeA.ArithmeticData,
+  uopAMO_MAXU -> TLOpcodeA.ArithmeticData
+))
+
+io.dmem.a.bits.param := MuxLookup(uop.uopc, TLAtomicOp.ADD)(Seq(
+  uopAMO_ADD  -> TLAtomicOp.ADD,
+  uopAMO_XOR  -> TLAtomicOp.XOR,
+  uopAMO_OR   -> TLAtomicOp.OR,
+  uopAMO_AND  -> TLAtomicOp.AND,
+  uopAMO_SWAP -> TLAtomicOp.SWAP,
+  uopAMO_MIN  -> TLAtomicOp.MIN,
+  uopAMO_MAX  -> TLAtomicOp.MAX,
+  uopAMO_MINU -> TLAtomicOp.MINU,
+  uopAMO_MAXU -> TLAtomicOp.MAXU
+))
+
+io.dmem.a.bits.size := 3.U  // 8 字节（64 位）
+io.dmem.a.bits.source := alloc_source_id
+io.dmem.a.bits.address := amo_addr
+io.dmem.a.bits.mask := 0xFF.U
+io.dmem.a.bits.data := amo_data
+```
+
+---
+
+## 3.6 乱序响应处理
+
+### 挑战
+
+**问题**：
+- 多个 Load 在途，响应乱序
+- 需要匹配响应到正确的 ROB 表项
+
+**示例**：
+```
+Load1 (rob_idx=5) → Load2 (rob_idx=8) → Load3 (rob_idx=10)
+  ↓                      ↓                      ↓
+Data(rob_idx=8) ← Data(rob_idx=5) ← Data(rob_idx=10)  [乱序]
+```
+
+### 解决方案：Load 请求表
+
+```scala
+class LoadRequestTable(implicit p: CoreParams, tlp: TileLinkParams) extends Module {
+  val io = IO(new Bundle {
+    val alloc = Flipped(Decoupled(new AllocReq))
+    val free = Flipped(Valid(new FreeReq))
+    val query = Flipped(new QueryReq)
+  })
+
+  case class LoadEntry extends Bundle {
+    val rob_idx = UInt(log2Ceil(p.numRobEntries).W)
+    val ld_type = UInt(3.W)  // Byte/Half/Word/Double
+    val addr_offset = UInt(3.W)  // 字节偏移（用于子字访问）
+  }
+
+  val valid = RegInit(VecInit(Seq.fill(1 << tlp.sourceBits)(false.B)))
+  val entries = Reg(Vec(1 << tlp.sourceBits, new LoadEntry))
+
+  // 分配
+  val free_id = PriorityEncoder(valid.map(!_))
+  io.alloc.ready := valid.contains(false.B)
+  io.alloc.bits.source := free_id
+
+  when(io.alloc.fire) {
+    valid(free_id) := true.B
+    entries(free_id) := io.alloc.bits.entry
+  }
+
+  // 查询
+  io.query.entry := entries(io.query.source)
+  io.query.hit := valid(io.query.source)
+
+  // 释放
+  when(io.free.valid) {
+    valid(io.free.bits.source) := false.B
+  }
+}
+```
+
+### 使用示例
+
+```scala
+// 发送 Load 请求
+when(io.dmem.a.fire && is_load) {
+  ldReqTable.io.alloc.valid := true.B
+  ldReqTable.io.alloc.bits.entry.rob_idx := uop.rob_idx
+  ldReqTable.io.alloc.bits.entry.ld_type := uop.mem_typ
+  ldReqTable.io.alloc.bits.entry.addr_offset := ld_addr(2, 0)
+
+  io.dmem.a.bits.source := ldReqTable.io.alloc.bits.source
+}
+
+// 接收响应
+when(io.dmem.d.fire) {
+  val entry = ldReqTable.io.query.entry
+  val hit = ldReqTable.io.query.hit
+
+  when(hit) {
+    // 写回 ROB
+    io.ld_resp.valid := true.B
+    io.ld_resp.bits.rob_idx := entry.rob_idx
+    io.ld_resp.bits.data := extractLoadData(io.dmem.d.bits.data,
+                                            entry.ld_type,
+                                            entry.addr_offset)
+
+    // 释放表项
+    ldReqTable.io.free.valid := true.B
+    ldReqTable.io.free.bits.source := io.dmem.d.bits.source
+  }
+}
+```
+
+---
+
+## 3.7 Load 数据提取
+
+### 挑战
+
+**问题**：
+- TileLink 返回整个 doubleword（8 字节）
+- Load 可能只需要 1/2/4 字节
+- 需要根据地址偏移和类型提取
+
+**示例**：
+```
+地址：0x80000002
+类型：LH（2 字节，有符号）
+返回：0x1234_5678_9ABC_DEF0
+提取：bytes[2:3] = 0x9ABC → 符号扩展 → 0xFFFF_FFFF_FFFF_9ABC
+```
+
+### 实现
+
+```scala
+def extractLoadData(data: UInt, typ: UInt, offset: UInt): UInt = {
+  val byte_data = VecInit((0 until 8).map(i => data((i+1)*8-1, i*8)))
+
+  val result = Wire(UInt(64.W))
+  result := MuxLookup(typ, 0.U)(Seq(
+    // LB（符号扩展）
+    0.U -> Cat(Fill(56, byte_data(offset)(7)), byte_data(offset)),
+
+    // LBU（零扩展）
+    4.U -> Cat(0.U(56.W), byte_data(offset)),
+
+    // LH（符号扩展）
+    1.U -> {
+      val half = Cat(byte_data(offset + 1.U), byte_data(offset))
+      Cat(Fill(48, half(15)), half)
+    },
+
+    // LHU（零扩展）
+    5.U -> {
+      val half = Cat(byte_data(offset + 1.U), byte_data(offset))
+      Cat(0.U(48.W), half)
+    },
+
+    // LW（符号扩展）
+    2.U -> {
+      val word = Cat(byte_data(offset + 3.U), byte_data(offset + 2.U),
+                     byte_data(offset + 1.U), byte_data(offset))
+      Cat(Fill(32, word(31)), word)
+    },
+
+    // LWU（零扩展）
+    6.U -> {
+      val word = Cat(byte_data(offset + 3.U), byte_data(offset + 2.U),
+                     byte_data(offset + 1.U), byte_data(offset))
+      Cat(0.U(32.W), word)
+    },
+
+    // LD（无扩展）
+    3.U -> data
+  ))
+
+  result
+}
+```
+
+---
+
+## 3.8 Store 确认处理
+
+### 挑战
+
+**问题**：
+- Store 需要确认完成（AccessAck）
+- 乱序确认需要匹配到正确的 Store
+
+### 解决方案：Store 请求表
+
+```scala
+class StoreRequestTable(implicit p: CoreParams, tlp: TileLinkParams) extends Module {
+  // 类似 LoadRequestTable
+  case class StoreEntry extends Bundle {
+    val rob_idx = UInt(log2Ceil(p.numRobEntries).W)
+  }
+
+  // 实现与 LoadRequestTable 类似
+  ...
+}
+
+// 使用
+when(io.dmem.d.fire && io.dmem.d.bits.opcode === TLOpcodeD.AccessAck) {
+  val entry = stReqTable.io.query.entry
+
+  // 通知 ROB Store 完成
+  io.st_ack.valid := true.B
+  io.st_ack.bits.rob_idx := entry.rob_idx
+
+  stReqTable.io.free.valid := true.B
+  stReqTable.io.free.bits.source := io.dmem.d.bits.source
+}
+```
+
+---
+
+## 3.9 访存序约束
+
+### RISC-V 访存序规则
+
+**基本规则**：
+- Load-Load：可以乱序
+- Load-Store：可以乱序
+- Store-Load：需要保序（或检测冲突）
+- Store-Store：需要保序
+
+### 当前实现（保守）
+
+LSU 当前实现：
+- Load 只在 Store 队列空时发射
+- 一次只有一个 Load 在途
+
+**TileLink 适配后保持相同策略**：
+```scala
+val can_issue_load = ldQueue.empty && stQueue.committed_empty
+io.dmem.a.valid := is_load && can_issue_load && source_avail
+```
+
+### 未来优化（阶段 4）
+
+- Load 可以越过 Store（地址不冲突时）
+- 多个 Load 在途（利用乱序响应）
+- Store 流水化
+
+---
+
+## 3.10 时序影响
+
+### SimpleMemIO 时序
+
+```
+Load:   req → [2 周期] → resp
+Store:  req → [2 周期] → resp（无需等待）
+```
+
+### TileLink 时序
+
+```
+Load:   a_fire → [1-2 周期] → d_fire（AccessAckData）
+Store:  a_fire → [1-2 周期] → d_fire（AccessAck）
+AMO:    a_fire → [1-2 周期] → d_fire（AccessAckData，返回旧值）
+```
+
+**结论**：
+- 时序基本相同
+- AMO 延迟显著降低（原需要软件模拟）
+
+---
+
+* 第 4 章：集成验证
+
+## 4.1 Frontend + LSU 协同
+
+### 测试场景
+
+```scala
+"Frontend and LSU with TileLink" should "work together" in {
+  test(new MyCoreTop) { dut =>
+    // 1. Frontend 取指
+    dut.io.imem.a.ready.poke(true.B)
+    dut.clock.step()
+    dut.io.imem.a.valid.expect(true.B)
+
+    // 2. 返回指令
+    dut.io.imem.d.valid.poke(true.B)
+    dut.io.imem.d.bits.data.poke(0x00000013L.U)  // nop
+    dut.clock.step()
+
+    // 3. LSU Load
+    dut.io.dmem.a.ready.poke(true.B)
+    dut.clock.step()
+    dut.io.dmem.a.valid.expect(true.B)
+    dut.io.dmem.a.bits.opcode.expect(TLOpcodeA.Get)
+
+    // 4. 返回数据
+    dut.io.dmem.d.valid.poke(true.B)
+    dut.io.dmem.d.bits.data.poke(0xDEADBEEFL.U)
+    dut.clock.step()
+  }
+}
+```
+
+---
+
+## 4.2 死锁避免
+
+### 潜在死锁场景
+
+**场景 1**：响应队列满
+```
+问题：Manager 发送请求，但无法接收响应（d_ready=0）
+解决：保证 d_ready 总是 1（或有足够缓冲）
+```
+
+**场景 2**：source ID 耗尽
+```
+问题：所有 source ID 被占用，无法发送新请求
+解决：限制在途请求数量（例：最多 8 个）
+```
+
+### 设计原则
+
+```scala
+// 1. 响应通道总是准备好
+io.dmem.d.ready := true.B
+
+// 2. 请求发送前检查 source 可用性
+io.dmem.a.valid := has_req && source_avail
+
+// 3. 限制在途请求数量
+val max_inflight = 8
+val inflight_cnt = PopCount(pending)
+val can_send = inflight_cnt < max_inflight.U
+```
+
+---
+
+## 4.3 性能测试
+
+### IPC 测量
+
+```scala
+// 在 MyCoreTop 中添加性能计数器
+val cycle_cnt = RegInit(0.U(64.W))
+val inst_cnt = RegInit(0.U(64.W))
+val load_cnt = RegInit(0.U(64.W))
+val store_cnt = RegInit(0.U(64.W))
+
+cycle_cnt := cycle_cnt + 1.U
+inst_cnt := inst_cnt + io.commit_count
+
+when(io.dmem.a.fire) {
+  when(io.dmem.a.bits.opcode === TLOpcodeA.Get) {
+    load_cnt := load_cnt + 1.U
+  }.elsewhen(io.dmem.a.bits.opcode === TLOpcodeA.PutFullData ||
+             io.dmem.a.bits.opcode === TLOpcodeA.PutPartialData) {
+    store_cnt := store_cnt + 1.U
+  }
+}
+
+// IPC = inst_cnt / cycle_cnt
+// Load 频率 = load_cnt / inst_cnt
+```
+
+---
+
+* 总结
+
+## Frontend 改造要点
+
+**接口**：SimpleMemIO → TileLink
+**请求**：Get（8 字节对齐）
+**响应**：AccessAckData → 2 条指令
+**source ID**：固定为 0（或简单递增）
+**重定向**：丢弃在途响应
+
+## LSU 改造要点
+
+**接口**：SimpleMemIO → TileLink
+**Load**：Get + 乱序响应 + 请求表
+**Store**：PutFullData/PutPartialData + 确认
+**AMO**：Arithmetic/Logical（原生支持）
+**访存序**：保持保守策略（阶段 2）
+
+## 性能影响
+
+**Frontend**：无损失
+**LSU**：
+- Load 延迟：相同
+- Store 延迟：相同
+- AMO 延迟：**显著降低**（原需软件模拟）
+- 吞吐：相同（阶段 2 保守策略）
+
+## 下一步优化（阶段 4）
+
+- Load 可越过 Store
+- 多个 Load 在途
+- Store 流水化
+- 地址冲突检测
+
+---
+

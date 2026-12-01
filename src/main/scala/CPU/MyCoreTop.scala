@@ -8,14 +8,18 @@ import MyCPU.be._
 import MyCPU.fe._
 import MyCPU.common._
 
-class MyCoreIO(implicit p: CoreParams) extends Bundle {
+class MyCoreIO(implicit p: CoreParams, tlp: TileLinkParams) extends Bundle {
   // 指令内存接口 (Instruction Memory Interface)
   // 用于前端 Fetch 取指
-  val imem = new SimpleMemIO
+  val imem = new TileLinkC
 
   // 数据内存接口 (Data Memory Interface)
   // 用于后端 LSU 读写数据
-  val dmem = new SimpleMemIO
+  val dmem = new TileLinkC
+
+  // 中断电平输入 (来自 CLINT)
+  val timer_irq = Input(Bool())
+  val soft_irq  = Input(Bool())
 
   val commit_count = Output(UInt(4.W))
 
@@ -24,13 +28,13 @@ class MyCoreIO(implicit p: CoreParams) extends Bundle {
   val debug_store  = Output(Vec(p.decodeWidth, new StoreDebug))
 }
 
-class MyCoreTop(implicit p: CoreParams) extends Module {
+class MyCoreTop(implicit p: CoreParams, tlp: TileLinkParams) extends Module {
   val io = IO(new MyCoreIO)
 
   // --------------------------------------------------------
   // A. 实例化前端和后端
   // --------------------------------------------------------
-  val frontend = Module(new FrontEnd)
+  val frontend = Module(new FrontEnd())
   val backend  = Module(new BackEndTOP)
 
   // --------------------------------------------------------
@@ -38,6 +42,8 @@ class MyCoreTop(implicit p: CoreParams) extends Module {
   // --------------------------------------------------------
   // 顺流：前端将取到的 FetchPacket 送给后端 (交接点：Decode 的输入队列)
   backend.io.from_frontend <> frontend.io.fetch_packet
+  backend.io.timer_irq := io.timer_irq
+  backend.io.soft_irq  := io.soft_irq
 
   // 逆流：后端遇到预测错误或异常时，要求前端重定向 PC 并冲刷流水线
   frontend.io.redirect_valid := backend.io.redirect_valid
@@ -52,7 +58,10 @@ class MyCoreTop(implicit p: CoreParams) extends Module {
   io.imem <> frontend.io.imem
 
   // 后端 LSU 的访存请求接出到 CoreTop 的 dmem
-  io.dmem <> backend.io.dmem
+  // LSU still speaks SimpleMemIO until Stage 4; convert at the top level
+  val dmemBridge = Module(new SimpleMemToTileLink)
+  dmemBridge.io.core <> backend.io.dmem
+  io.dmem <> dmemBridge.io.tl
 
   // --------------------------------------------------------
   // D. 辅助 Debug 探针 (可选，极力推荐)

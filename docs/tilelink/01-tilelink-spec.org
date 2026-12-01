@@ -1,0 +1,803 @@
+#+TITLE: TileLink 完整规范：TL-C 接口 + TL-UH 实现
+#+DATE: 2026-11-22
+#+STARTUP: overview
+
+* 概述
+
+本文档定义 MyCPU 项目的 TileLink 协议规范：
+- **TL-C 完整接口**（对外暴露）
+- **TL-UH 实现子集**（阶段 2 单核）
+- **参数化设计**（支持 64 bit / 128 bit）
+- **升级路径**（阶段 2 → 阶段 6 双核）
+
+---
+
+* 第 1 章：TL-C 完整接口定义
+
+## 1.1 设计原则
+
+**接口优先**：
+- 对外暴露完整 TL-C 接口
+- 支持所有 TL-C 操作码和字段
+- 为未来扩展预留空间
+
+**语义递进**：
+- 阶段 2：实现 UH 子集（5 个操作）
+- 阶段 6：扩展到完整 TL-C（8+ 个操作）
+
+**参数化**：
+- dataBits：64 (阶段 2) / 128 (阶段 6)
+- sourceBits：4（��持 16 个并发请求）
+
+---
+
+## 1.2 Channel A（请求通道）
+
+### 字段定义
+
+| 字段名 | 位宽 | 类型 | 说明 |
+|--------|------|------|------|
+| opcode | 3 | UInt | 操作类型（0-7） |
+| param | 3 | UInt | 操作参数 |
+| size | 3 | UInt | log2(字节数)：0=1B, 1=2B, 2=4B, 3=8B |
+| source | sourceBits | UInt | 请求 ID，用于匹配响应 |
+| address | 64 | UInt | 物理地址（字节寻址） |
+| mask | dataBits/8 | UInt | 字节掩码 |
+| data | dataBits | UInt | 写数据 |
+| corrupt | 1 | Bool | 数据是否损坏 |
+
+### TL-C 新增字段（阶段 6）
+
+| 字段名 | 位宽 | 类型 | 说明 |
+|--------|------|------|------|
+| grow | 2 | UInt | 权限增长 |
+| shrink | 2 | UInt | 权限缩减 |
+| prune | 1 | Bool | 修剪提示 |
+
+### 操作码定义
+
+**UH 层操作码（阶段 2 实现）**：
+
+| 操作 | 码值 | 阶段 2 | 说明 |
+|------|------|--------|------|
+| PutFullData | 0 | ✓ | 完整数据写 |
+| PutPartialData | 1 | ✓ | 部分数据写 |
+| Arithmetic | 2 | ✓ | 原子算术操作 |
+| Logical | 3 | ✓ | 原子逻辑操作 |
+| Get | 4 | ✓ | 读请求 |
+| Intent | 5 | ⊗ → | 预取提示（阶段 6） |
+
+**TL-C 层操作码（阶段 6 实现）**：
+
+| 操作 | 码值 | 阶段 2 | 说明 |
+|------|------|--------|------|
+| AcquireBlock | 6 | ⊗ → | 块 acquire |
+| AcquirePerm | 7 | ⊗ → | 权限 acquire |
+
+### 握手规则
+
+**Ready-Valid 握手**：
+```
+时钟周期：  N      N+1      N+2
+           ───────────────────
+valid      ──────────┐  ┌────
+ready      ─┐  ┌─────┘  └────
+握手       X  ✓  X
+           ───────────────────
+```
+
+**规则**：
+- `valid && ready` 时握手发生
+- valid 可先于 ready 拉高（等待）
+- ready 可先于 valid 拉高（准备好）
+- 握手后，数据锁存，valid 可拉低
+
+### 字段约束
+
+**address 对齐**：
+```
+size=k 的访问要求 address[k-1:0] = 0
+
+示例：
+  size=0 (1B)   → 无对齐要求
+  size=1 (2B)   → addr[0] = 0
+  size=2 (4B)   → addr[1:0] = 0
+  size=3 (8B)   → addr[2:0] = 0
+```
+
+**mask 编码**：
+```
+mask[i] = 1 表示第 i 个字节有效
+
+示例（dataBits=64，8 字节）：
+  写前 2 字节：mask = 0x03
+  写后 2 字节：mask = 0xC0
+  写全部 8 字节：mask = 0xFF
+```
+
+**param 编码**：
+
+*Arithmetic 操作*：
+| param | 操作 |
+|-------|------|
+| 0 | MIN（有符号） |
+| 1 | MAX（有符号） |
+| 2 | MINU（无符号） |
+| 3 | MAXU（无符号） |
+| 4 | ADD |
+
+*Logical 操作*：
+| param | 操作 |
+|-------|------|
+| 0 | XOR |
+| 1 | OR |
+| 2 | AND |
+| 3 | SWAP |
+
+---
+
+## 1.3 Channel D（响应通道）
+
+### 字段定义
+
+| 字段名 | 位宽 | 类型 | 说明 |
+|--------|------|------|------|
+| opcode | 3 | UInt | 响应类型 |
+| param | 2 | UInt | 响应参数 |
+| size | 3 | UInt | 返回数据大小 |
+| source | sourceBits | UInt | 对应请求的 source ID |
+| sink | 1 | UInt | 返回 ID |
+| denied | 1 | Bool | 访问是否被拒绝 |
+| data | dataBits | UInt | 读返回数据 |
+| corrupt | 1 | Bool | 数据是否损坏 |
+
+### 操作码定义
+
+**UH 层操作码（阶段 2 实现）**：
+
+| 操作 | 码值 | 阶段 2 | 说明 |
+|------|------|--------|------|
+| AccessAck | 0 | ✓ | 写完成确认 |
+| AccessAckData | 1 | ✓ | 读完成+数据 |
+| HintAck | 2 | ⊗ → | 预取确认 |
+
+**TL-C 层操作码（阶段 6 实现）**：
+
+| 操作 | 码值 | 阶段 2 | 说明 |
+|------|------|--------|------|
+| Grant | 4 | ⊗ → | 一致性 grant |
+| GrantData | 5 | ⊗ → | Grant+数据 |
+| ReleaseAck | 6 | ⊗ → | Release 确认 |
+
+### 请求-响应对应
+
+| Channel A | Channel D | 返回数据 | 阶段 2 |
+|-----------|-----------|---------|--------|
+| Get | AccessAckData | 是 | ✓ |
+| PutFullData | AccessAck | 否 | ✓ |
+| PutPartialData | AccessAck | 否 | ✓ |
+| Arithmetic | AccessAckData | 是（旧值） | ✓ |
+| Logical | AccessAckData | 是（旧值） | ✓ |
+| Intent | HintAck | 否 | ⊗ → |
+| AcquireBlock | Grant/GrantData | 可能 | ⊗ → |
+| AcquirePerm | Grant | 否 | ⊗ → |
+
+---
+
+## 1.4 Channel E（确认通道）
+
+### 字段定义
+
+| 字段名 | 位宽 | 类型 | 说明 |
+|--------|------|------|------|
+| sink | 1 | UInt | 确认哪个 D 通道 |
+
+### 实现状态
+
+**阶段 2**：⊗ 可选（建议不实现）
+**阶段 6**：✓ 必须（用于 Grant 确认）
+
+---
+
+## 1.5 协议规则
+
+### 请求-响应匹配
+
+**基本规则**：
+1. 每个 Channel A 请求必须收到恰好一个 Channel D 响应
+2. 响应通过 `source` 字段匹配请求
+3. 响应可以乱序返回
+
+### 乱序响应处理
+
+**示例**：
+```
+时刻  请求           响应
+  0   Get(id=0)  →
+  1   Get(id=1)  →
+  2                ← AccessAckData(id=1)  [乱序！]
+  3   Get(id=2)  →
+  4                ← AccessAckData(id=0)
+  5                ← AccessAckData(id=2)
+```
+
+**要求**：
+- Manager 必须能处理乱序响应
+- 通过 `source` 字段确定响应对应的请求
+- 对于 Load：必须能重排序，确保程序序正确性
+
+### 背压处理
+
+**Channel A 背压**：
+```
+当 a_ready=0 时：
+  - Manager 不能发送新请求
+  - 必须保持当前请求所有字段稳定
+```
+
+**Channel D 背压**：
+```
+当 d_ready=0 时：
+  - Slave 不能发送新响应
+  - 必须保持当前响应所有字段稳定
+```
+
+---
+
+## 1.6 Chisel 类型定义
+
+### 参数定义
+
+```scala
+case class TileLinkParams(
+  addressBits: Int = 64,  // 地址宽度
+  dataBits: Int = 64,     // 数据宽度（64 或 128）
+  sizeBits: Int = 3,      // size 字段宽度
+  sourceBits: Int = 4,    // source ID 宽度
+  sinkBits: Int = 1,      // sink ID 宽度
+  maskBits: Int = -1,     // 自动 = dataBits / 8
+  beatBytes: Int = -1     // 自动 = dataBits / 8
+) {
+  val maskBitsCalc: Int = if (maskBits == -1) dataBits / 8 else maskBits
+  val beatBytesCalc: Int = if (beatBytes == -1) dataBits / 8 else beatBytes
+}
+```
+
+### Channel A 类型
+
+```scala
+class TileLinkA(implicit p: TileLinkParams) extends Bundle {
+  val opcode  = UInt(3.W)
+  val param   = UInt(3.W)
+  val size    = UInt(3.W)
+  val source  = UInt(p.sourceBits.W)
+  val address = UInt(p.addressBits.W)
+  val mask    = UInt(p.maskBitsCalc.W)
+  val data    = UInt(p.dataBits.W)
+  val corrupt = Bool()
+
+  // TL-C 新增字段（阶段 6）
+  // val grow    = UInt(2.W)
+  // val shrink  = UInt(2.W)
+  // val prune   = Bool()
+}
+```
+
+### Channel D 类型
+
+```scala
+class TileLinkD(implicit p: TileLinkParams) extends Bundle {
+  val opcode  = UInt(3.W)
+  val param   = UInt(2.W)
+  val size    = UInt(3.W)
+  val source  = UInt(p.sourceBits.W)
+  val sink    = UInt(p.sinkBits.W)
+  val denied  = Bool()
+  val data    = UInt(p.dataBits.W)
+  val corrupt = Bool()
+}
+```
+
+### 完整接口
+
+```scala
+class TileLinkC(implicit p: TileLinkParams) extends Bundle {
+  val a = Decoupled(new TileLinkA)
+  val d = Flipped(Decoupled(new TileLinkD))
+  val e = Decoupled(new TileLinkE)  // 阶段 2 悬空（valid=0 / ready=1），阶段 6 启用
+}
+```
+
+---
+
+* 第 2 章：TL-UH 实现矩阵
+
+## 2.1 Channel A 操作码实现
+
+### Get（读请求）✓
+
+**状态**：✓ 阶段 2 完整实现
+
+**功能**：
+- 从指定地址读取数据
+- 支持 1B、2B、4B、8B 大小
+- 返回 AccessAckData
+
+**参数**：
+```
+opcode  = 4
+param   = 0
+size    = log2(字节数)
+address = 目标地址（必须对齐）
+mask    = 全 1（未使用）
+data    = 无关
+```
+
+**响应**：
+```
+opcode  = AccessAckData (1)
+data    = 读取的数据
+denied  = 0（成功）
+```
+
+**测试用例**：
+- 读 1 字节、2 字节、4 字节、8 字节
+- 对齐和非对齐地址
+- 跨缓存行边界
+
+---
+
+### PutFullData（完整数据写）✓
+
+**状态**：✓ 阶段 2 完整实现
+
+**功能**：
+- 向指定地址写入数据
+- 支持 1B、2B、4B、8B 大小
+- 返回 AccessAck
+
+**参数**：
+```
+opcode  = 0
+param   = 0
+size    = log2(字节数)
+address = 目标地址（必须对齐）
+mask    = 全 1
+data    = 写入的数据
+```
+
+**响应**：
+```
+opcode  = AccessAck (0)
+denied  = 0（成功）
+```
+
+---
+
+### PutPartialData（部分数据写）✓
+
+**状态**：✓ 阶段 2 完整实现
+
+**功能**：
+- 向指定地址写入部分数据
+- mask 指定哪些字节有效
+- 返回 AccessAck
+
+**参数**：
+```
+opcode  = 1
+param   = 0
+size    = log2(最大字节数)
+address = 目标地址
+mask    = 字节掩码
+data    = 写入的数据
+```
+
+**测试用例**：
+- 写低 2 字节（mask = 0x03）
+- 写高 2 字节（mask = 0xC0）
+- 写不连续字节（mask = 0x55）
+
+---
+
+### Arithmetic（原子算术操作）✓
+
+**状态**：✓ 阶段 2 完整实现
+
+**功能**：
+- 原子地读-修改-写
+- 支持 ADD、MIN、MINU、MAX、MAXU
+- 返回旧值
+
+**参数**：
+```
+opcode  = 2
+param   = 算术操作类型（0-4）
+size    = log2(字节数)
+address = 目标地址（必须对齐）
+mask    = 全 1
+data    = 操作数
+```
+
+**响应**：
+```
+opcode  = AccessAckData (1)
+data    = 旧值（操作前的值）
+denied  = 0
+```
+
+---
+
+### Logical（原子逻辑操作）✓
+
+**状态**：✓ 阶段 2 完整实现
+
+**功能**：
+- 原子地读-修改-写
+- 支持 XOR、OR、AND、SWAP
+- 返回旧值
+
+**参数**：
+```
+opcode  = 3
+param   = 逻辑操作类型（0-3）
+size    = log2(字节数)
+address = 目标地址（必须对齐）
+mask    = 全 1
+data    = 操作数
+```
+
+---
+
+### Intent（预取提示）⊗ →
+
+**状态**：⊗ 阶段 2 不实现 → 阶段 6 实现
+
+**阶段 2 处理**：
+```scala
+when(io.tl_a.bits.opcode === TLOpcodeA.Intent) {
+  io.tl_d.bits.opcode := TLOpcodeD.HintAck
+  io.tl_d.bits.denied := 1.B  // ← 不支持
+}
+```
+
+---
+
+### AcquireBlock、AcquirePerm ⊗ →
+
+**状态**：⊗ 阶段 2 不实现 → 阶段 6 实现
+
+**阶段 2 处理**：
+```scala
+when(io.tl_a.bits.opcode === TLOpcodeA.AcquireBlock ||
+     io.tl_a.bits.opcode === TLOpcodeA.AcquirePerm) {
+  io.tl_d.bits.opcode := TLOpcodeD.AccessAck
+  io.tl_d.bits.denied := 1.B  // ← 不支持
+}
+```
+
+---
+
+## 2.2 字段实现矩阵
+
+| 字段 | 阶段 2 | 阶段 6 | 说明 |
+|------|--------|--------|------|
+| opcode | ✓ | ✓ | 操作码 |
+| param | ✓ | ✓ | 参数 |
+| size | ✓ | ✓ | 数据大小 |
+| source | ✓ | ✓ | 请求 ID |
+| address | ✓ | ✓ | 物理地址 |
+| mask | ✓ | ✓ | 字节掩码 |
+| data | ✓ | ✓ | 写数据/返回数据 |
+| corrupt | ✓ | ✓ | 数据损坏标志 |
+| denied | ✓ | ✓ | 访问拒绝标志 |
+| grow | ⊗ | → | 权限增长（忽略） |
+| shrink | ⊗ | → | 权限缩减（忽略） |
+| prune | ⊗ | → | 修剪提示（忽略） |
+
+---
+
+## 2.3 测试覆盖矩阵
+
+### 单元测试
+
+| 测试用例 | 阶段 2 | 说明 |
+|---------|--------|------|
+| Get（1B/2B/4B/8B） | ✓ | 各种大小的读 |
+| PutFullData | ✓ | 完整写 |
+| PutPartialData | ✓ | 部分写（mask） |
+| Arithmetic（所有 param） | ✓ | ADD/MIN/MAX 等 |
+| Logical（所有 param） | ✓ | XOR/OR/AND/SWAP |
+| 乱序响应 | ✓ | 多个请求，乱序返回 |
+| 背压测试 | ✓ | a_ready/d_ready 随机 |
+| denied 返回 | ✓ | 不支持操作返回 denied |
+
+### 集成测试
+
+| 测试用例 | 阶段 2 | 说明 |
+|---------|--------|------|
+| Frontend 取指 | ✓ | Get 操作 |
+| LSU 读写 | ✓ | Get/Put 操作 |
+| LSU 原子操作 | ✓ | Arithmetic/Logical |
+| CLINT 读写 | ✓ | MMIO |
+| TileLink2AXI4 桥 | ✓ | 协议转换 |
+
+---
+
+## 2.4 实现优先级
+
+### P0（必须实现）
+
+1. ✓ Get
+2. ✓ PutFullData
+3. ✓ PutPartialData
+4. ✓ AccessAck
+5. ✓ AccessAckData
+6. ✓ 握手逻辑
+7. ✓ 乱序响应
+
+### P1（应该实现）
+
+1. ✓ Arithmetic（所有 param）
+2. ✓ Logical（所有 param）
+3. ✓ denied 返回
+
+### P2（可选，阶段 6）
+
+1. → Intent
+2. → AcquireBlock
+3. → AcquirePerm
+4. → Grant/GrantData
+5. → Release/ReleaseAck
+6. → Probe
+7. → Channel E
+
+---
+
+* 第 3 章：参数化设计
+
+## 3.1 设计理念
+
+**一次设计，多次配置**：
+- 阶段 2：dataBits=64，单核足够
+- 阶段 6：dataBits=128，双核必需
+- 升级成本：改 1 行参数 + 重新生成
+
+---
+
+## 3.2 TileLinkParams 定义
+
+```scala
+case class TileLinkParams(
+  addressBits: Int = 64,
+  dataBits: Int = 64,     // 阶段 2: 64，阶段 6: 128
+  sizeBits: Int = 3,
+  sourceBits: Int = 4,    // 16 个并发事务
+  sinkBits: Int = 1,
+  maskBits: Int = -1,     // 自动 = dataBits / 8
+  beatBytes: Int = -1     // 自动 = dataBits / 8
+) {
+  require(dataBits == 64 || dataBits == 128, "dataBits must be 64 or 128")
+  require(sourceBits >= 1 && sourceBits <= 8, "sourceBits must be 1-8")
+
+  val maskBitsCalc: Int = if (maskBits == -1) dataBits / 8 else maskBits
+  val beatBytesCalc: Int = if (beatBytes == -1) dataBits / 8 else beatBytes
+
+  require(maskBitsCalc == dataBits / 8, "maskBits must equal dataBits / 8")
+  require(beatBytesCalc == dataBits / 8, "beatBytes must equal dataBits / 8")
+}
+```
+
+---
+
+## 3.3 阶段配置
+
+### 阶段 2（单核）
+
+```scala
+implicit val tlParams2 = TileLinkParams(
+  dataBits = 64,    // 64 bit 数据
+  sourceBits = 4,       // 16 个并发请求
+  addressBits = 64,
+  sinkBits = 1
+)
+```
+
+**理由**：
+- 单核带宽需求：~48 bit/周期
+- 64 bit 可用：64 bit/周期
+- 利用率：75%（充足）
+
+### 阶段 6（双核）
+
+```scala
+implicit val tlParams6 = TileLinkParams(
+  dataBits = 128,   // 128 bit 数据（升级）
+  sourceBits = 4,       // 不变
+  addressBits = 64,
+  sinkBits = 1
+)
+```
+
+**理由**：
+- 双核 + 一致性需求：120-144 bit/周期
+- 128 bit 可用：128 bit/周期
+- 利用率：94-113%（充足）
+
+---
+
+## 3.4 带宽需求分析
+
+### 单核场景
+
+| 指标 | 值 |
+|------|-----|
+| IPC | 1.5（理想双发） |
+| 访存频率 | 0.5 次/指令 |
+| 带宽需求 | 48 bit/周期 |
+| 64 bit 利用率 | 75% |
+| 结论 | ✓ 充足 |
+
+### 双核场景
+
+| 指标 | 64 bit | 128 bit |
+|------|--------|---------|
+| 带宽需求 | 96 bit/周期 | 96 bit/周期 |
+| 一致性开销 | +25-50% | +25-50% |
+| 总需求 | 120-144 bit/周期 | 120-144 bit/周期 |
+| 可用带宽 | 64 bit/周期 | 128 bit/周期 |
+| 缺口 | **-56~80 bit** | 充足 |
+| IPC 影响 | -40%（0.9） | 保持（1.4） |
+| 结论 | ❌ 不足 | ✓ 充足 |
+
+---
+
+## 3.5 升级成本
+
+**代码改动**：
+```scala
+// 阶段 2
+implicit val tlParams = TileLinkParams(dataBits = 64)
+
+// 阶段 6（改 1 行）
+implicit val tlParams = TileLinkParams(dataBits = 128)
+```
+
+**其他改动**：
+- Bundle 定义：✓ 参数化，自动适配
+- 操作码枚举：✓ 无需改动
+- 状态机：✓ 无需改动
+- 测试框架：重新生成
+
+**时间成本**：
+- 参数改动：1 分钟
+- 重新生成 Verilog：自动
+- 回归测试：2-3 天
+- **总计**：2-3 天（几乎免费）
+
+---
+
+* 第 4 章：升级路径
+
+## 4.1 阶段 2 → 阶段 6
+
+### 接口兼容性 ✅
+
+**关键**：MyCoreTop 接口完全不变
+
+```scala
+// 阶段 2 和阶段 6 相同
+class MyCoreTop(implicit p: CoreParams, tlp: TileLinkParams) extends Module {
+  val io = IO(new Bundle {
+    val tl_imem = new TileLinkC  // ← 接口定义相同
+    val tl_dmem = new TileLinkC  // ← 接口定义相同
+    ...
+  })
+}
+```
+
+唯一变化：`tlp.dataBits = 64 → 128`
+
+### 操作码兼容性 ✅
+
+**阶段 2 实现的 5 个操作在阶段 6 保持不变**：
+- Get、PutFullData、PutPartialData
+- Arithmetic、Logical
+
+**阶段 6 新增 3 个操作**：
+- Intent、AcquireBlock、AcquirePerm
+
+**实现方式**：增量添加
+
+```scala
+// 阶段 2：拒绝
+when(opcode === Acquire) { denied := 1.B }
+
+// 阶段 6：完整实现
+when(opcode === Acquire) {
+  // 一致性逻辑
+  ...
+}
+```
+
+### 升级时间评估
+
+```
+阶段 2：12-18 天（UH 子集）
+阶段 6：10-15 天（完整 TL-C，增量）
+
+vs 纯 TL-UL 方案：
+阶段 2：12-18 天
+阶段 6：15-20 天（需重做接口）
+
+节省：5-10 天
+```
+
+---
+
+## 4.2 升级检查清单
+
+### 接口层
+
+- [ ] 无需改动（TL-C 接口已完整）✓
+
+### 参数层
+
+- [ ] 改 `dataBits = 128`
+- [ ] 重新生成 Verilog
+
+### 实现层
+
+- [ ] 添加 Intent 处理
+- [ ] 添加 Acquire* 处理
+- [ ] 添加 Grant/Release 响应
+- [ ] 实现 Channel E
+- [ ] 实现权限管理（grow/shrink）
+- [ ] 实现一致性状态机
+
+### 测试层
+
+- [ ] 多核一致性测试
+- [ ] 权限转移测试
+- [ ] Probe 处理测试
+- [ ] 性能测试（双核 IPC）
+
+---
+
+* 总结
+
+## 阶段 2 实现范围
+
+✅ **完整实现**（5 个操作）：
+- Get
+- PutFullData、PutPartialData
+- Arithmetic、Logical
+
+⊗ **不实现**（3 个操作）：
+- Intent（返回 denied）
+- AcquireBlock、AcquirePerm（返回 denied）
+
+→ **预留字段**：
+- grow、shrink、prune（忽略）
+
+## 参数配置
+
+**阶段 2**：
+- dataBits = 64
+- sourceBits = 4
+- 单核充足
+
+**阶段 6**：
+- dataBits = 128（升级）
+- sourceBits = 4（不变）
+- 双核充足
+
+## 升级保证
+
+✅ 接口不变
+✅ 操作码兼容
+✅ 增量实现
+✅ 低成本升级（2-3 天）
+
+---
+

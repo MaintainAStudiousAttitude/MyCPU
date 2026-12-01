@@ -47,7 +47,7 @@ extends Bundle
   val valid = Bool()
   val addr  = UInt(p.xLen.W)
   val data  = UInt(p.xLen.W)
-  val size  = UInt(2.W)
+  val size  = UInt(3.W)
 }
 
 // 异常信息:从 ROB 流向 CSR 文件写入 mepc/mcause/mtval
@@ -99,7 +99,7 @@ with MyCPU.common.constants.ScalaOpConsts {
   val addr  = UInt(p.xLen.W)
   val data  = UInt(p.xLen.W) // Store用的数据
   val cmd   = UInt(MC_SZ.W)  // M_XRD (读) 或 M_XWR (写)
-  val size  = UInt(2.W)      // MT_B, MT_H, MT_W, MT_D
+  val size  = UInt(3.W)      // MT_B, MT_H, MT_W, MT_D (MT_D = 4 needs 3 bits)
 }
 
 // 访存响应
